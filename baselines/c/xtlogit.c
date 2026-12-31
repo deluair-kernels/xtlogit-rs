@@ -1,3 +1,4 @@
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -912,7 +913,65 @@ static double clogit_panel_c(
     return ll;
 }
 
-static int run_fe(const XtlogtData *d) {
+// Bounded short-panel version of the Rust moment recursion. Larger designs
+// and extreme linear predictors fall back to the log-space reference.
+static inline double short_panel(const double *x, const double *y, size_t t, size_t k,
+                                 size_t count, const double *b, double *score,
+                                 double *info, int need_hess) {
+    size_t m = count < t-count ? count : t-count;
+    double sign = m == count ? 1.0 : -1.0;
+    double mass[9] = {1.0}, mean[9][4] = {{0}}, cov[9][4][4] = {{{0}}};
+    double observed = 0;
+    memset(score, 0, k*sizeof(double));
+    for (size_t i = 0; i < t; ++i) {
+        const double *row = x + i*k;
+        double eta = sign * dot_vec(row, b, k);
+        if (fabs(eta) > 20) return clogit_panel_c(x,y,t,k,count,b,score,info,need_hess);
+        if ((y[i] > 0.5) == (sign > 0)) {
+            observed += eta;
+            for (size_t j=0; j<k; ++j) score[j] += sign*row[j];
+        }
+        double weight = exp(eta);
+        for (size_t s = m < i+1 ? m : i+1; s; --s) {
+            double inc = mass[s-1]*weight;
+            double total = inc + mass[s];
+            double inv = 1/total, p = inc*inv, q = mass[s]*inv;
+            mass[s] = total;
+            if (!need_hess) continue;
+            double delta[4];
+            for (size_t r=0; r<k; ++r) {
+                double u = mean[s-1][r] + sign*row[r];
+                delta[r] = u - mean[s][r];
+                mean[s][r] = p*u + q*mean[s][r];
+                for (size_t c=0; c<=r; ++c)
+                    cov[s][r][c] = q*cov[s][r][c] + p*cov[s-1][r][c] + p*q*delta[r]*delta[c];
+            }
+        }
+    }
+    if (need_hess) {
+        for (size_t r=0; r<k; ++r) {
+            score[r] -= mean[m][r];
+            for (size_t c=0; c<=r; ++c) info[r*k+c] = info[c*k+r] = cov[m][r][c];
+        }
+    }
+    return observed-log(mass[m]);
+}
+
+static double panel_eval(const double *x, const double *y, size_t t, size_t k,
+                         size_t count, const double *b, double *score,
+                         double *info, int need_hess, int fast) {
+    if (fast && t <= 16) {
+        switch (k) {
+            case 1: return short_panel(x,y,t,1,count,b,score,info,need_hess);
+            case 2: return short_panel(x,y,t,2,count,b,score,info,need_hess);
+            case 3: return short_panel(x,y,t,3,count,b,score,info,need_hess);
+            case 4: return short_panel(x,y,t,4,count,b,score,info,need_hess);
+        }
+    }
+    return clogit_panel_c(x,y,t,k,count,b,score,info,need_hess);
+}
+
+static int run_fe(const XtlogtData *d, int fast) {
     size_t k = (size_t)d->k_covs;
     double *beta = (double *)calloc(k, sizeof(double));
     double *cand = (double *)calloc(k, sizeof(double));
@@ -935,7 +994,7 @@ static int run_fe(const XtlogtData *d) {
         if (k_sum == 0 || k_sum == t_len) continue;
         n_used += t_len;
         g_used++;
-        ll += clogit_panel_c(&d->x[r0 * k], &d->y[r0], t_len, k, k_sum, beta, sc_i, hs_i, 1);
+        ll += panel_eval(&d->x[r0 * k], &d->y[r0], t_len, k, k_sum, beta, sc_i, hs_i, 1, fast);
         for (size_t j = 0; j < k; j++) grad[j] += sc_i[j];
         for (size_t idx = 0; idx < k * k; idx++) hess[idx] += hs_i[idx];
     }
@@ -950,7 +1009,7 @@ static int run_fe(const XtlogtData *d) {
         int accepted = 0;
         while (alpha >= 1e-12) {
             for (size_t j = 0; j < k; j++) cand[j] = beta[j] + alpha * step[j];
-            double cll = 0.0;
+            double cll = 0.0, comp = 0.0;
             for (size_t g = 0; g < (size_t)d->n_panels; g++) {
                 size_t r0 = (size_t)d->panel_offsets[g];
                 size_t r1 = (size_t)d->panel_offsets[g + 1];
@@ -960,9 +1019,12 @@ static int run_fe(const XtlogtData *d) {
                     if (d->y[r] > 0.5) k_sum++;
                 }
                 if (k_sum == 0 || k_sum == t_len) continue;
-                cll += clogit_panel_c(&d->x[r0 * k], &d->y[r0], t_len, k, k_sum, cand, sc_i, hs_i, 0);
+                double delta = panel_eval(&d->x[r0 * k], &d->y[r0], t_len, k, k_sum, cand, sc_i, hs_i, 0, fast) - comp;
+                double next = cll + delta;
+                comp = (next - cll) - delta;
+                cll = next;
             }
-            if (isfinite(cll) && cll >= ll + 1e-4 * alpha * slope - 1e-12) {
+            if (isfinite(cll) && cll >= ll + 1e-4 * alpha * slope - 8.0 * DBL_EPSILON * fabs(ll)) {
                 ll = cll;
                 memcpy(beta, cand, k * sizeof(double));
                 accepted = 1;
@@ -982,7 +1044,7 @@ static int run_fe(const XtlogtData *d) {
                 if (d->y[r] > 0.5) k_sum++;
             }
             if (k_sum == 0 || k_sum == t_len) continue;
-            clogit_panel_c(&d->x[r0 * k], &d->y[r0], t_len, k, k_sum, beta, sc_i, hs_i, 1);
+            panel_eval(&d->x[r0 * k], &d->y[r0], t_len, k, k_sum, beta, sc_i, hs_i, 1, fast);
             for (size_t j = 0; j < k; j++) grad[j] += sc_i[j];
             for (size_t idx = 0; idx < k * k; idx++) hess[idx] += hs_i[idx];
         }
@@ -994,16 +1056,16 @@ static int run_fe(const XtlogtData *d) {
     double *vce = (double *)malloc(k * k * sizeof(double));
     invert_mat(hess, k, vce);
     printf("MODE=1\n");
-    printf("LL=%.12f\n", ll);
-    printf("LL_NULL=%.12f\n", ll_null);
-    printf("PSEUDO_R2=%.12f\n", 1.0 - ll / ll_null);
-    printf("LR_CHI2=%.12f\n", 2.0 * (ll - ll_null));
+    printf("LL=%.17g\n", ll);
+    printf("LL_NULL=%.17g\n", ll_null);
+    printf("PSEUDO_R2=%.17g\n", 1.0 - ll / ll_null);
+    printf("LR_CHI2=%.17g\n", 2.0 * (ll - ll_null));
     printf("N_USED=%zu\n", n_used);
     printf("G_USED=%zu\n", g_used);
     printf("ITERS=%zu\n", iters);
     printf("CONVERGED=%d\n", converged ? 1 : 0);
-    for (size_t j = 0; j < k; j++) printf("BETA_%zu=%.12f\n", j, beta[j]);
-    for (size_t j = 0; j < k; j++) printf("SE_%zu=%.12f\n", j, sqrt(fmax(0.0, vce[j * k + j])));
+    for (size_t j = 0; j < k; j++) printf("BETA_%zu=%.17g\n", j, beta[j]);
+    for (size_t j = 0; j < k; j++) printf("SE_%zu=%.17g\n", j, sqrt(fmax(0.0, vce[j * k + j])));
 
     free(beta);
     free(cand);
@@ -1031,7 +1093,7 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int rc;
     if (d.model_mode == 1) {
-        rc = run_fe(&d);
+        rc = run_fe(&d, argc == 3 && strcmp(argv[2], "--moments") == 0);
     } else if (d.model_mode == 0 || d.model_mode == 2) {
         rc = run_re(&d);
     } else {

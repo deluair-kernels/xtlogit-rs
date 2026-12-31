@@ -6,8 +6,8 @@ use std::f64::consts::PI;
 
 use crate::error::{Result, XtlogitError};
 use crate::linalg::{
-    chi2_sf, dot, gauss_hermite, invert_matrix, link_eval, log_add_exp, max_abs, norm_cdf,
-    sandwich, sigmoid, solve_linear_system, LinkFamily,
+    chi2_sf, dot, gauss_hermite, invert_matrix, link_eval, max_abs, norm_cdf, sigmoid,
+    solve_linear_system, LinkFamily,
 };
 use crate::panel::{summarize_params, wald_zero_test, CoefRow, PanelBinaryData, VceKind};
 
@@ -16,7 +16,7 @@ use crate::panel::{summarize_params, wald_zero_test, CoefRow, PanelBinaryData, V
 pub struct ReConfig {
     /// Link function (`Logit`, `Probit`, or `CLogLog`).
     pub link: LinkFamily,
-    /// Number of Gauss-Hermite quadrature points (Stata default: 12).
+    /// Number of Gauss-Hermite quadrature points.
     pub n_quad: usize,
     /// Use Rabe-Hesketh adaptive Gauss-Hermite quadrature (`true`) or Butler-Moffitt standard GHQ (`false`).
     pub adaptive: bool,
@@ -32,7 +32,7 @@ impl Default for ReConfig {
     fn default() -> Self {
         Self {
             link: LinkFamily::Logit,
-            n_quad: 12,
+            n_quad: 24,
             adaptive: true,
             vce: VceKind::Oim,
             max_iter: 200,
@@ -105,6 +105,8 @@ pub struct ReResult {
     pub iterations: usize,
     /// Convergence status.
     pub converged: bool,
+    /// Infinity norm of the final integrated score.
+    pub score_norm: f64,
 }
 
 impl ReResult {
@@ -132,8 +134,8 @@ impl ReResult {
                 LinkFamily::Logit => sigmoid(eta),
                 LinkFamily::Probit => norm_cdf(eta),
                 LinkFamily::CLogLog => {
-                    let e = eta.clamp(-30.0, 3.5).exp();
-                    1.0 - (-e).exp()
+                    let e = eta.min(700.).exp();
+                    -(-e).exp_m1()
                 }
             };
             p += (w * inv_sqrt_pi) * mu;
@@ -152,6 +154,29 @@ pub fn fit_pooled_glm(
     max_iter: usize,
     tol: f64,
 ) -> Result<PooledBinaryResult> {
+    if n_obs == 0
+        || k_covs == 0
+        || y.len() != n_obs
+        || n_obs.checked_mul(k_covs) != Some(x.len())
+        || y.iter().any(|&v| v != 0. && v != 1.)
+        || max_iter == 0
+        || !tol.is_finite()
+        || tol <= 0.
+    {
+        return Err(XtlogitError::InvalidInput(
+            "invalid pooled binary sample or parameters".into(),
+        ));
+    }
+    let cols = (0..k_covs)
+        .map(|j| x.iter().skip(j).step_by(k_covs).copied().collect())
+        .collect();
+    let kept = crate::linalg::pivoted_rank(cols)?;
+    if kept.len() != k_covs {
+        return Err(XtlogitError::SingularMatrix(format!(
+            "pooled design rank {} of {k_covs}, independent columns {kept:?}",
+            kept.len()
+        )));
+    }
     let mut beta = vec![0.0; k_covs];
     let p_bar = (y.iter().sum::<f64>() / (n_obs as f64)).clamp(1e-4, 1.0 - 1e-4);
     let ll_null: f64 = y
@@ -261,7 +286,7 @@ impl PanelScratch {
 
 #[inline]
 fn logit_mu_l1p(eta: f64) -> (f64, f64) {
-    let ec = eta.clamp(-38.0, 38.0);
+    let ec = eta;
     let e = (-ec.abs()).exp();
     let l1p = e.ln_1p() + if ec > 0.0 { ec } else { 0.0 };
     let mu = if ec >= 0.0 {
@@ -295,55 +320,48 @@ fn eval_re_panel(
     let q_len = nodes.len();
 
     let (u_hat, tau_hat) = if adaptive {
+        // The posterior score decreases strictly. Keep a bracket when a
+        // Newton step crosses the mode, including after rejected BFGS trials.
         let mut u = u_modes[g];
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
         let s2 = sigma_u * sigma_u;
-        if link == LinkFamily::Logit {
-            for _ in 0..12 {
-                let mut h1 = -u;
-                let mut h2 = 1.0;
-                for r in range.clone() {
-                    let mu = sigmoid(xb_all[r] + sigma_u * u);
-                    h1 += sigma_u * (data.y[r] - mu);
-                    h2 += s2 * (mu * (1.0 - mu));
-                }
-                let step = h1 / h2.max(1.0);
-                u += step;
-                if step.abs() <= 1e-12 * (1.0 + u.abs()) {
-                    break;
-                }
-            }
-            let mut h2 = 1.0;
-            for r in range.clone() {
-                let mu = sigmoid(xb_all[r] + sigma_u * u);
-                h2 += s2 * (mu * (1.0 - mu));
-            }
-            u_modes[g] = u;
-            (u, 1.0 / h2.max(1.0).sqrt())
-        } else {
-            for _ in 0..12 {
-                let mut h1 = -u;
-                let mut h2 = 1.0;
-                for r in range.clone() {
-                    let eta = xb_all[r] + sigma_u * u;
-                    let (_, _, gi, hi) = link_eval(data.y[r], eta, link);
-                    h1 += sigma_u * gi;
-                    h2 += s2 * hi;
-                }
-                let step = h1 / h2.max(1.0);
-                u += step;
-                if step.abs() <= 1e-12 * (1.0 + u.abs()) {
-                    break;
-                }
-            }
-            let mut h2 = 1.0;
+        let mut curvature = 1.;
+        for i in 0..80 {
+            let mut score = -u;
+            curvature = 1.;
             for r in range.clone() {
                 let eta = xb_all[r] + sigma_u * u;
-                let (_, _, _, hi) = link_eval(data.y[r], eta, link);
-                h2 += s2 * hi;
+                let (gi, wi) = if link == LinkFamily::Logit {
+                    let mu = sigmoid(eta);
+                    (data.y[r] - mu, mu * (1. - mu))
+                } else {
+                    let (_, _, g, h) = link_eval(data.y[r], eta, link);
+                    (g, h)
+                };
+                score += sigma_u * gi;
+                curvature += s2 * wi;
             }
-            u_modes[g] = u;
-            (u, 1.0 / h2.max(1.0).sqrt())
+            let step = score / curvature;
+            if step.abs() <= 1e-13 * (1. + u.abs()) {
+                break;
+            }
+            if i == 79 || !step.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            if score > 0. {
+                lo = u
+            } else {
+                hi = u
+            }
+            let proposal = u + step;
+            u = if proposal <= lo || proposal >= hi {
+                0.5 * (lo + hi)
+            } else {
+                proposal
+            };
         }
+        u_modes[g] = u;
+        (u, curvature.sqrt().recip())
     } else {
         (0.0, 1.0)
     };
@@ -492,6 +510,9 @@ fn eval_re_all(
 
     for g in 0..data.n_panels {
         let ll_i = eval_re_panel(ctx, &xb_all, sigma_u, g, u_modes, need_grad, &mut scratch);
+        if !ll_i.is_finite() {
+            return (f64::NEG_INFINITY, vec![f64::NAN; k + 1], Vec::new());
+        }
         total_ll += ll_i;
         if need_grad {
             for (dst, &src) in total_grad.iter_mut().zip(scratch.score_i.iter()) {
@@ -538,7 +559,7 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         adaptive: cfg.adaptive,
     };
 
-    // Pick initial psi via a quick coarse grid over sigma_u in {0.25, 0.5, 1.0, 1.5}
+    // Pick initial psi via a quick coarse grid over sigma_u in {0.25, 0.6, 1.1, 1.7}
     let mut u_modes = vec![0.0; data.n_panels];
     let mut best_theta = vec![0.0; d];
     best_theta[0..k].copy_from_slice(&pooled.beta);
@@ -561,6 +582,11 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         }
     }
 
+    if !best_ll.is_finite() {
+        return Err(XtlogitError::NonFiniteData(
+            "no finite starting quadrature".into(),
+        ));
+    }
     let mut theta = best_theta;
     let (mut ll, mut grad, _) = eval_re_all(&ctx, &theta, &mut u_modes, true, false);
 
@@ -571,7 +597,7 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
             inv_h[r * d + c] = pooled.vce_oim[r * k + c];
         }
     }
-    inv_h[k * d + k] = 0.05;
+    inv_h[k * d + k] = 0.05_f64.min(20. / data.n_panels as f64);
 
     let mut converged = max_abs(&grad) <= cfg.tol;
     let mut iters = 0_usize;
@@ -600,13 +626,16 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         let mut accepted = false;
         let mut next_theta = theta.clone();
         let mut next_ll = ll;
+        let mut trial_modes = u_modes.clone();
         while alpha >= 1e-12 {
             for j in 0..d {
                 next_theta[j] = theta[j] + alpha * dir[j];
             }
             next_theta[k] = next_theta[k].clamp(-12.0, 5.0);
-            let (cand_ll, _, _) = eval_re_all(&ctx, &next_theta, &mut u_modes, false, false);
+            trial_modes.copy_from_slice(&u_modes);
+            let (cand_ll, _, _) = eval_re_all(&ctx, &next_theta, &mut trial_modes, false, false);
             if cand_ll.is_finite() && cand_ll >= ll + 1e-4 * alpha * slope - 1e-12 {
+                u_modes = trial_modes;
                 next_ll = cand_ll;
                 accepted = true;
                 break;
@@ -661,11 +690,12 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         }
     }
 
-    // Polish up to 2 central-difference Newton steps ONLY if BFGS did not yet reach cfg.tol
+    // The integrated score and derivative of the finite adaptive sum differ
+    // by quadrature error. Near a stationary point solve the score equations
+    // directly, guarding against a material drop in approximate likelihood.
     let mut neg_hess = vec![0.0; d * d];
-    for _polish_iter in 0..2 {
+    for _polish_iter in 0..cfg.max_iter.saturating_sub(iters).min(6) {
         if max_abs(&grad) <= cfg.tol {
-            converged = true;
             break;
         }
         let eps_step = 1e-6_f64;
@@ -702,7 +732,12 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
                     }
                     cand[k] = cand[k].clamp(-12.0, 5.0);
                     let (cand_ll, cand_g, _) = eval_re_all(&ctx, &cand, &mut u_modes, true, false);
-                    if cand_ll.is_finite() && cand_ll >= ll - 1e-12 {
+                    let improves_score =
+                        max_abs(&cand_g) < max_abs(&grad) && max_abs(&step) * alpha < 0.01;
+                    if cand_ll.is_finite()
+                        && (cand_ll >= ll - 1e-12
+                            || (improves_score && cand_ll >= ll - 1e-7 * (1. + ll.abs())))
+                    {
                         theta = cand;
                         ll = cand_ll;
                         grad = cand_g;
@@ -713,7 +748,6 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
                     alpha *= 0.5;
                 }
                 if !moved || max_abs(&grad) <= cfg.tol {
-                    converged = max_abs(&grad) <= cfg.tol;
                     break;
                 }
             } else {
@@ -724,8 +758,15 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         }
     }
 
+    converged = max_abs(&grad) <= cfg.tol;
     // Compute final neg_hess & panel_scores at final theta
     let eps_h = 1e-6_f64;
+    let leverage = cfg.vce.leverage();
+    let mut infos = if leverage {
+        vec![vec![0.; d * d]; data.n_panels]
+    } else {
+        Vec::new()
+    };
     neg_hess.fill(0.0);
     for col in 0..d {
         let h_c = eps_h * (1.0 + theta[col].abs());
@@ -733,8 +774,18 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         let mut tm = theta.clone();
         tp[col] += h_c;
         tm[col] -= h_c;
-        let (_, gp, _) = eval_re_all(&ctx, &tp, &mut u_modes, true, false);
-        let (_, gm, _) = eval_re_all(&ctx, &tm, &mut u_modes, true, false);
+        let (_, gp, sp) = eval_re_all(&ctx, &tp, &mut u_modes, true, leverage);
+        let (_, gm, sm) = eval_re_all(&ctx, &tm, &mut u_modes, true, leverage);
+        if gp.iter().chain(&gm).any(|v| !v.is_finite()) {
+            return Err(XtlogitError::NonFiniteData(
+                "invalid quadrature during information calculation".into(),
+            ));
+        }
+        for (g, info) in infos.iter_mut().enumerate() {
+            for row in 0..d {
+                info[row * d + col] = (sm[g][row] - sp[g][row]) / (2. * h_c)
+            }
+        }
         for row in 0..d {
             neg_hess[row * d + col] = -(gp[row] - gm[row]) / (2.0 * h_c);
         }
@@ -747,81 +798,15 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         }
     }
 
-    let (_, _, panel_scores) = eval_re_all(
-        &ctx,
-        &theta,
-        &mut u_modes,
-        cfg.vce != VceKind::Oim,
-        cfg.vce != VceKind::Oim,
-    );
-
-    let bread = match invert_matrix(&neg_hess, d) {
-        Ok(inv) => inv,
-        Err(_) => {
-            let mut reg = neg_hess.clone();
-            for j in 0..d {
-                reg[j * d + j] += 1e-8;
-            }
-            invert_matrix(&reg, d)?
-        }
-    };
-
-    let vce_matrix = match cfg.vce {
-        VceKind::Oim => bread,
-        VceKind::Opg => {
-            let mut opg = vec![0.0; d * d];
-            for s in &panel_scores {
-                for r in 0..d {
-                    for c in 0..d {
-                        opg[r * d + c] += s[r] * s[c];
-                    }
-                }
-            }
-            invert_matrix(&opg, d)?
-        }
-        VceKind::RobustHc1 => {
-            let g_cnt = panel_scores.len();
-            let scale = if g_cnt > 1 {
-                (g_cnt as f64) / ((g_cnt - 1) as f64)
-            } else {
-                1.0
-            };
-            let mut meat = vec![0.0; d * d];
-            for s in &panel_scores {
-                for r in 0..d {
-                    for c in 0..d {
-                        meat[r * d + c] += scale * s[r] * s[c];
-                    }
-                }
-            }
-            sandwich(&bread, &meat, d)
-        }
-        VceKind::Cluster => {
-            let mut cluster_sums: std::collections::BTreeMap<usize, Vec<f64>> =
-                std::collections::BTreeMap::new();
-            for (g, s) in panel_scores.iter().enumerate() {
-                let cid = data.cluster_ids[data.panel_range(g).start];
-                let entry = cluster_sums.entry(cid).or_insert_with(|| vec![0.0; d]);
-                for j in 0..d {
-                    entry[j] += s[j];
-                }
-            }
-            let m_c = cluster_sums.len();
-            let scale = if m_c > 1 {
-                (m_c as f64) / ((m_c - 1) as f64)
-            } else {
-                1.0
-            };
-            let mut meat = vec![0.0; d * d];
-            for s in cluster_sums.values() {
-                for r in 0..d {
-                    for c in 0..d {
-                        meat[r * d + c] += scale * s[r] * s[c];
-                    }
-                }
-            }
-            sandwich(&bread, &meat, d)
-        }
+    let bread = invert_matrix(&neg_hess, d)?;
+    let vce_matrix = if cfg.vce == VceKind::Oim {
+        bread
+    } else {
+        let (_, _, scores) = eval_re_all(&ctx, &theta, &mut u_modes, true, true);
+        let ids: Vec<_> = (0..data.n_panels)
+            .map(|g| data.cluster_ids[data.panel_offsets[g]])
+            .collect();
+        crate::inference::covariance(cfg.vce, &bread, scores, infos, &ids, d)?
     };
 
     let beta = theta[0..k].to_vec();
@@ -865,7 +850,6 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
     };
     let (wald_chi2, wald_df, wald_pvalue) = wald_zero_test(&theta, &vce_matrix, &wald_indices)?;
 
-    let _ = log_add_exp;
     Ok(ReResult {
         link: cfg.link,
         n_quad: cfg.n_quad,
@@ -890,5 +874,6 @@ pub fn fit_re_panel(data: &PanelBinaryData, cfg: &ReConfig) -> Result<ReResult> 
         n_panels: data.n_panels,
         iterations: iters,
         converged,
+        score_norm: max_abs(&grad),
     })
 }

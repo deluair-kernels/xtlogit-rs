@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "CLI for xtlogit-core panel binary choice estimators and benchmarks"
 
 [[bin]]
@@ -12,3 +13,5 @@ path = "src/main.rs"
 
 [dependencies]
 xtlogit-core = { path = "../xtlogit-core" }
+csv = "1.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -1,26 +1,22 @@
 //! Chamberlain (1980) Conditional Fixed-Effects Logit (`xtlogit, fe` / `clogit`)
 //! via log-space Krailo-Pike / Howard recursive elementary symmetric polynomials.
 //!
-//! Log-space forward/backward dynamic programming prevents overflow and underflow
-//! for arbitrarily large panel lengths `T_i`, while directional tangent differentiation
-//! yields exact analytical gradients and observed Hessians in `O(K * T_i * k_i)`.
+//! Rolling log masses and conditional moments require O(min(s,T-s) K²) storage.
 
 use crate::error::{Result, XtlogitError};
-use crate::linalg::{
-    chi2_sf, dot, invert_matrix, log_add_exp, mat_mul, max_abs, sandwich, solve_linear_system,
-};
+use crate::linalg::{chi2_sf, dot, invert_matrix, max_abs, pivoted_rank, solve_linear_system};
 use crate::panel::{summarize_params, wald_zero_test, CoefRow, PanelBinaryData, VceKind};
 
 /// Configuration for Chamberlain conditional fixed-effects logit.
 #[derive(Debug, Clone)]
 pub struct ClogitConfig {
-    /// VCE estimator (`Oim`, `Opg`, `RobustHc1`, or `Cluster`).
+    /// Covariance estimator for conditional likelihood scores.
     pub vce: VceKind,
     /// Maximum Newton-Raphson iterations.
     pub max_iter: usize,
     /// Convergence tolerance on gradient sup-norm and step norm.
     pub tol: f64,
-    /// Automatically drop covariates with zero within-panel variation (Stata behavior).
+    /// Automatically omit dependent columns of the within-panel design.
     pub drop_time_invariant: bool,
 }
 
@@ -48,7 +44,7 @@ pub struct ClogitResult {
     pub vce_matrix: Vec<f64>,
     /// Indices of original covariates retained.
     pub kept_col_indices: Vec<usize>,
-    /// Indices of time-invariant covariates omitted.
+    /// Indices of dependent within-panel covariates omitted.
     pub dropped_col_indices: Vec<usize>,
     /// Conditional log-likelihood at the optimum.
     pub log_likelihood: f64,
@@ -78,10 +74,9 @@ pub struct ClogitResult {
     pub converged: bool,
 }
 
-/// Log-space Krailo-Pike evaluation for a single panel `i` with `T` rows and `k_sum = sum(y)`.
-///
-/// Computes `(ll_i, score_i [K], neg_hess_i [K x K])` using exact forward-backward
-/// log-space elementary symmetric polynomials and directional tangent differentiation.
+/// Conditional log likelihood, score and optional observed information.
+/// The state at degree s stores log mass and the mean and covariance of
+/// the selected covariate sum. Descending updates preserve the previous row.
 pub fn clogit_panel_eval(
     x_panel: &[f64],
     y_panel: &[f64],
@@ -91,156 +86,188 @@ pub fn clogit_panel_eval(
     beta: &[f64],
     compute_hessian: bool,
 ) -> (f64, Vec<f64>, Vec<f64>) {
-    let mut eta = vec![0.0; t_len];
-    for t in 0..t_len {
-        eta[t] = dot(&x_panel[t * k_covs..(t + 1) * k_covs], beta);
-    }
+    let mut work = Moments::default();
+    let ll = work.eval(
+        x_panel,
+        &y_panel[..t_len],
+        k_sum,
+        &beta[..k_covs],
+        compute_hessian,
+    );
+    (ll, work.score, work.info)
+}
 
-    // Shift eta by max(eta) for extra numerical calm; shift cancels identically in ll, p, dp.
-    let eta_max = eta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut eta_s = vec![0.0; t_len];
-    for t in 0..t_len {
-        eta_s[t] = eta[t] - eta_max;
-    }
-
-    let stride = k_sum + 1;
-    let mut f_dp = vec![f64::NEG_INFINITY; (t_len + 1) * stride];
-    f_dp[0] = 0.0;
-    for t in 0..t_len {
-        f_dp[(t + 1) * stride] = 0.0;
-        let max_s = (t + 1).min(k_sum);
-        let et = eta_s[t];
-        for s in 1..=max_s {
-            let a = f_dp[t * stride + s];
-            let b = f_dp[t * stride + (s - 1)] + et;
-            f_dp[(t + 1) * stride + s] = log_add_exp(a, b);
-        }
-    }
-
-    let log_r = f_dp[t_len * stride + k_sum];
-    let sum_y_eta: f64 = y_panel.iter().zip(eta_s.iter()).map(|(&y, &e)| y * e).sum();
-    let ll = sum_y_eta - log_r;
-
-    let mut b_dp = vec![f64::NEG_INFINITY; (t_len + 1) * stride];
-    b_dp[t_len * stride] = 0.0;
-    for t in (0..t_len).rev() {
-        b_dp[t * stride] = 0.0;
-        let max_s = (t_len - t).min(k_sum);
-        let et = eta_s[t];
-        for s in 1..=max_s {
-            let a = b_dp[(t + 1) * stride + s];
-            let b = b_dp[(t + 1) * stride + (s - 1)] + et;
-            b_dp[t * stride + s] = log_add_exp(a, b);
-        }
-    }
-
-    let mut l_t = vec![f64::NEG_INFINITY; t_len];
-    let mut p_t = vec![0.0; t_len];
-    for t in 0..t_len {
-        let mut lt = f64::NEG_INFINITY;
-        for s in 0..k_sum {
-            let ft = f_dp[t * stride + s];
-            let bt = b_dp[(t + 1) * stride + (k_sum - 1 - s)];
-            if ft.is_finite() && bt.is_finite() {
-                lt = log_add_exp(lt, ft + bt);
+#[derive(Default)]
+struct Moments {
+    log_mass: Vec<f64>,
+    mean: Vec<f64>,
+    cov: Vec<f64>,
+    delta: Vec<f64>,
+    score: Vec<f64>,
+    info: Vec<f64>,
+}
+impl Moments {
+    // With T <= 16, |eta| <= 20 and degree <= 8 all masses lie between
+    // exp(-160) and 2^16 exp(160). Only this bounded path uses ordinary masses.
+    fn short<const K: usize>(
+        &mut self,
+        x: &[f64],
+        y: &[f64],
+        count: usize,
+        b: &[f64],
+    ) -> Option<f64> {
+        let m = count.min(y.len() - count);
+        let sign = if m == count { 1. } else { -1. };
+        let mut mass = [0.; 9];
+        mass[0] = 1.;
+        let mut means = [[0.; K]; 9];
+        let mut cov = [[[0.; K]; K]; 9];
+        let mut obs = 0.;
+        self.score.resize(K, 0.);
+        self.score.fill(0.);
+        for (i, (&out, row)) in y.iter().zip(x.as_chunks::<K>().0).enumerate() {
+            let eta = sign * dot(row, b);
+            if eta.abs() > 20. {
+                return None;
             }
-        }
-        l_t[t] = lt;
-        if lt.is_finite() {
-            p_t[t] = (eta_s[t] + lt - log_r).exp();
-        }
-    }
-
-    let mut score = vec![0.0; k_covs];
-    for t in 0..t_len {
-        let diff = y_panel[t] - p_t[t];
-        let row = &x_panel[t * k_covs..(t + 1) * k_covs];
-        for j in 0..k_covs {
-            score[j] += diff * row[j];
-        }
-    }
-
-    if !compute_hessian {
-        return (ll, score, Vec::new());
-    }
-
-    let mut hess = vec![0.0; k_covs * k_covs];
-    let mut df = vec![0.0; (t_len + 1) * stride];
-    let mut db = vec![0.0; (t_len + 1) * stride];
-
-    for col in 0..k_covs {
-        df.fill(0.0);
-        for t in 0..t_len {
-            let max_s = (t + 1).min(k_sum);
-            let et = eta_s[t];
-            let vt = x_panel[t * k_covs + col];
-            for s in 1..=max_s {
-                let m = f_dp[(t + 1) * stride + s];
-                if !m.is_finite() {
-                    continue;
-                }
-                let a = f_dp[t * stride + s];
-                let b = f_dp[t * stride + (s - 1)] + et;
-                let wa = if a.is_finite() { (a - m).exp() } else { 0.0 };
-                let wb = if b.is_finite() { (b - m).exp() } else { 0.0 };
-                df[(t + 1) * stride + s] =
-                    wa * df[t * stride + s] + wb * (df[t * stride + (s - 1)] + vt);
-            }
-        }
-
-        db.fill(0.0);
-        for t in (0..t_len).rev() {
-            let max_s = (t_len - t).min(k_sum);
-            let et = eta_s[t];
-            let vt = x_panel[t * k_covs + col];
-            for s in 1..=max_s {
-                let m = b_dp[t * stride + s];
-                if !m.is_finite() {
-                    continue;
-                }
-                let a = b_dp[(t + 1) * stride + s];
-                let b = b_dp[(t + 1) * stride + (s - 1)] + et;
-                let wa = if a.is_finite() { (a - m).exp() } else { 0.0 };
-                let wb = if b.is_finite() { (b - m).exp() } else { 0.0 };
-                db[t * stride + s] =
-                    wa * db[(t + 1) * stride + s] + wb * (db[(t + 1) * stride + (s - 1)] + vt);
-            }
-        }
-
-        let d_log_r = df[t_len * stride + k_sum];
-        for t in 0..t_len {
-            let lt = l_t[t];
-            if !lt.is_finite() {
-                continue;
-            }
-            let mut dlt = 0.0;
-            for s in 0..k_sum {
-                let ft = f_dp[t * stride + s];
-                let bt = b_dp[(t + 1) * stride + (k_sum - 1 - s)];
-                if ft.is_finite() && bt.is_finite() {
-                    let w = ((ft + bt) - lt).exp();
-                    dlt += w * (df[t * stride + s] + db[(t + 1) * stride + (k_sum - 1 - s)]);
+            let w = eta.exp();
+            if (out > 0.5) == (sign > 0.) {
+                obs += eta;
+                for j in 0..K {
+                    self.score[j] += sign * row[j]
                 }
             }
-            let vt = x_panel[t * k_covs + col];
-            let dp_t = p_t[t] * (vt + dlt - d_log_r);
-            let row = &x_panel[t * k_covs..(t + 1) * k_covs];
-            for r in 0..k_covs {
-                hess[r * k_covs + col] += row[r] * dp_t;
+            for s in (1..=m.min(i + 1)).rev() {
+                let inc = w * mass[s - 1];
+                let total = mass[s] + inc;
+                let inv = total.recip();
+                let p = inc * inv;
+                let q = mass[s] * inv;
+                mass[s] = total;
+                let mut diff = [0.; K];
+                for r in 0..K {
+                    let u = means[s - 1][r] + sign * row[r];
+                    diff[r] = u - means[s][r];
+                    means[s][r] = q * means[s][r] + p * u;
+                    for c in 0..=r {
+                        cov[s][r][c] =
+                            q * cov[s][r][c] + p * cov[s - 1][r][c] + p * q * diff[r] * diff[c];
+                    }
+                }
             }
         }
+        self.info.resize(K * K, 0.);
+        for r in 0..K {
+            self.score[r] -= means[m][r];
+            for c in 0..=r {
+                self.info[r * K + c] = cov[m][r][c];
+                self.info[c * K + r] = cov[m][r][c];
+            }
+        }
+        Some(obs - mass[m].ln())
     }
 
-    // Symmetrize negative Hessian for floating-point cleanliness
-    for r in 0..k_covs {
-        for c in (r + 1)..k_covs {
-            let avg = 0.5 * (hess[r * k_covs + c] + hess[c * k_covs + r]);
-            hess[r * k_covs + c] = avg;
-            hess[c * k_covs + r] = avg;
+    fn eval(&mut self, x: &[f64], y: &[f64], count: usize, b: &[f64], hess: bool) -> f64 {
+        if hess && y.len() <= 16 {
+            let fast = match b.len() {
+                1 => self.short::<1>(x, y, count, b),
+                2 => self.short::<2>(x, y, count, b),
+                3 => self.short::<3>(x, y, count, b),
+                4 => self.short::<4>(x, y, count, b),
+                _ => None,
+            };
+            if let Some(ll) = fast {
+                return ll;
+            }
+        }
+        match b.len() {
+            1 => self.update(x, y, count, b, hess, 1),
+            2 => self.update(x, y, count, b, hess, 2),
+            3 => self.update(x, y, count, b, hess, 3),
+            4 => self.update(x, y, count, b, hess, 4),
+            k => self.update(x, y, count, b, hess, k),
         }
     }
-
-    (ll, score, hess)
+    #[inline(always)]
+    fn update(
+        &mut self,
+        x: &[f64],
+        y: &[f64],
+        count: usize,
+        b: &[f64],
+        hess: bool,
+        k: usize,
+    ) -> f64 {
+        // Complementing y and negating X leaves the conditional probability unchanged.
+        let m = count.min(y.len() - count);
+        let sign = if m == count { 1. } else { -1. };
+        let kk = k * k;
+        self.log_mass.resize(m + 1, 0.);
+        self.mean.resize((m + 1) * k, 0.);
+        self.delta.resize(k, 0.);
+        self.score.resize(k, 0.);
+        self.score.fill(0.);
+        if hess {
+            self.cov.resize((m + 1) * kk, 0.);
+            self.info.resize(kk, 0.)
+        }
+        let mut obs = 0.;
+        for (i, (&out, row)) in y.iter().zip(x.chunks_exact(k)).enumerate() {
+            let eta = sign * dot(row, b);
+            if (out > 0.5) == (sign > 0.) {
+                obs += eta;
+                for j in 0..k {
+                    self.score[j] += sign * row[j]
+                }
+            }
+            for s in (1..=m.min(i + 1)).rev() {
+                let incl = self.log_mass[s - 1] + eta;
+                let (p, q) = if s > i {
+                    self.log_mass[s] = incl;
+                    (1., 0.)
+                } else {
+                    let excl = self.log_mass[s];
+                    let z = (-(incl - excl).abs()).exp();
+                    self.log_mass[s] = incl.max(excl) + z.ln_1p();
+                    let w = 1. / (1. + z);
+                    if incl >= excl {
+                        (w, z * w)
+                    } else {
+                        (z * w, w)
+                    }
+                };
+                let a = s * k;
+                for j in 0..k {
+                    let prev = self.mean[a - k + j] + sign * row[j];
+                    let old = self.mean[a + j];
+                    self.delta[j] = prev - old;
+                    self.mean[a + j] = p * prev + q * old;
+                }
+                if hess {
+                    // Total covariance includes the between-branch outer product.
+                    for r in 0..k {
+                        let d = p * q * self.delta[r];
+                        for c in 0..=r {
+                            let pos = s * kk + r * k + c;
+                            self.cov[pos] =
+                                q * self.cov[pos] + p * self.cov[pos - kk] + d * self.delta[c];
+                        }
+                    }
+                }
+            }
+        }
+        for r in 0..k {
+            self.score[r] -= self.mean[m * k + r];
+            if hess {
+                for c in 0..=r {
+                    let v = self.cov[m * kk + r * k + c];
+                    self.info[r * k + c] = v;
+                    self.info[c * k + r] = v;
+                }
+            }
+        }
+        obs - self.log_mass[m]
+    }
 }
 
 /// Fit Chamberlain (1980) conditional fixed-effects logit on `data`.
@@ -276,32 +303,22 @@ pub fn fit_clogit(data: &PanelBinaryData, cfg: &ClogitConfig) -> Result<ClogitRe
         ));
     }
 
-    // Check within-panel variation for each covariate across active panels
-    let mut kept_cols = Vec::new();
-    let mut dropped_cols = Vec::new();
-    for j in 0..data.k_covs {
-        let mut max_within_dev = 0.0_f64;
-        for (_, range, _) in &active_panels {
-            let t_len = range.len() as f64;
-            let mean: f64 = range
-                .clone()
-                .map(|r| data.x[r * data.k_covs + j])
-                .sum::<f64>()
-                / t_len;
-            for r in range.clone() {
-                max_within_dev = max_within_dev.max((data.x[r * data.k_covs + j] - mean).abs());
-            }
+    // Difference against the first row of each stratum to remove nuisance levels.
+    let mut columns = vec![Vec::with_capacity(n_obs_used); data.k_covs];
+    for (_, range, _) in &active_panels {
+        for (j, col) in columns.iter_mut().enumerate() {
+            let base = data.x[range.start * data.k_covs + j];
+            col.extend(range.clone().map(|r| data.x[r * data.k_covs + j] - base));
         }
-        if max_within_dev > 1e-12 {
-            kept_cols.push(j);
-        } else if cfg.drop_time_invariant {
-            dropped_cols.push(j);
-        } else {
-            return Err(XtlogitError::SingularMatrix(format!(
-                "covariate '{}' (col {j}) has zero within-panel variation",
-                data.col_names[j]
-            )));
-        }
+    }
+    let kept_cols = pivoted_rank(columns)?;
+    let dropped_cols: Vec<_> = (0..data.k_covs)
+        .filter(|j| !kept_cols.contains(j))
+        .collect();
+    if !cfg.drop_time_invariant && !dropped_cols.is_empty() {
+        return Err(XtlogitError::SingularMatrix(format!(
+            "dependent within-panel columns {dropped_cols:?}"
+        )));
     }
 
     if kept_cols.is_empty() {
@@ -322,79 +339,105 @@ pub fn fit_clogit(data: &PanelBinaryData, cfg: &ClogitConfig) -> Result<ClogitRe
     let mut packed_ranges = Vec::with_capacity(active_panels.len());
     let mut packed_clusters = Vec::with_capacity(active_panels.len());
     let mut off = 0_usize;
-    for &(g, ref range, k_sum) in &active_panels {
+    for &(_, ref range, k_sum) in &active_panels {
         let t_len = range.len();
         for r in range.clone() {
             for &j in &kept_cols {
-                packed_x.push(data.x[r * data.k_covs + j]);
+                packed_x.push(data.x[r * data.k_covs + j] - data.x[range.start * data.k_covs + j]);
             }
             packed_y.push(data.y[r]);
         }
         packed_ranges.push((off, t_len, k_sum));
         packed_clusters.push(data.cluster_ids[range.start]);
-        let _ = g;
+
         off += t_len;
     }
 
-    // Helper evaluating (ll, grad, neg_hess, panel_scores)
-    let eval_all = |beta: &[f64], need_hess: bool, need_scores: bool| {
-        let mut total_ll = 0.0;
-        let mut total_grad = vec![0.0; k_kept];
-        let mut total_hess = if need_hess {
-            vec![0.0; k_kept * k_kept]
-        } else {
-            Vec::new()
-        };
-        let mut panel_scores = if need_scores {
-            Vec::with_capacity(packed_ranges.len())
-        } else {
-            Vec::new()
-        };
-
-        for &(p_off, t_len, k_sum) in &packed_ranges {
-            let xp = &packed_x[p_off * k_kept..(p_off + t_len) * k_kept];
-            let yp = &packed_y[p_off..p_off + t_len];
-            let (ll_i, g_i, h_i) = clogit_panel_eval(xp, yp, t_len, k_kept, k_sum, beta, need_hess);
-            total_ll += ll_i;
-            for j in 0..k_kept {
-                total_grad[j] += g_i[j];
+    let block = |ranges: &[(usize, usize, usize)], beta: &[f64], need_scores: bool| {
+        let mut ll = 0.;
+        let mut grad = vec![0.; k_kept];
+        let mut hess = vec![0.; k_kept * k_kept];
+        let mut scores = Vec::new();
+        let mut infos = Vec::new();
+        let mut scratch = Moments::default();
+        let mut compensation = 0.;
+        for &(start, t, count) in ranges {
+            let end = start + t;
+            let value = scratch.eval(
+                &packed_x[start * k_kept..end * k_kept],
+                &packed_y[start..end],
+                count,
+                beta,
+                true,
+            );
+            let y = value - compensation;
+            let next = ll + y;
+            compensation = (next - ll) - y;
+            ll = next;
+            for (v, x) in grad.iter_mut().zip(&scratch.score) {
+                *v += x
             }
-            if need_hess {
-                for idx in 0..(k_kept * k_kept) {
-                    total_hess[idx] += h_i[idx];
-                }
+            for (v, x) in hess.iter_mut().zip(&scratch.info) {
+                *v += x
             }
             if need_scores {
-                panel_scores.push(g_i);
+                scores.push(scratch.score.clone());
+                if cfg.vce.leverage() {
+                    infos.push(scratch.info.clone())
+                }
             }
         }
-        (total_ll, total_grad, total_hess, panel_scores)
+        (ll, grad, hess, scores, infos)
+    };
+
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let limit = std::env::var("XTLOGIT_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(available);
+    let workers = limit
+        .min(available)
+        .min(packed_ranges.len() / 850)
+        .clamp(1, 8);
+    let eval_all = |beta: &[f64], need_scores: bool| {
+        if workers == 1 {
+            return block(&packed_ranges, beta, need_scores);
+        }
+        std::thread::scope(|scope| {
+            let mut chunks = packed_ranges.chunks(packed_ranges.len().div_ceil(workers));
+            let first = chunks.next().unwrap_or_default();
+            let handles: Vec<_> = chunks
+                .map(|chunk| scope.spawn(move || block(chunk, beta, need_scores)))
+                .collect();
+            let (mut ll, mut grad, mut hess, mut scores, mut infos) =
+                block(first, beta, need_scores);
+            for handle in handles {
+                let (part, g, h, s, i) = handle
+                    .join()
+                    .unwrap_or_else(|err| std::panic::resume_unwind(err));
+                ll += part;
+                for (v, x) in grad.iter_mut().zip(g) {
+                    *v += x
+                }
+                for (v, x) in hess.iter_mut().zip(h) {
+                    *v += x
+                }
+                scores.extend(s);
+                infos.extend(i);
+            }
+            (ll, grad, hess, scores, infos)
+        })
     };
 
     let mut beta = vec![0.0; k_kept];
-    let (ll_null, mut grad, mut neg_hess, _) = eval_all(&beta, true, false);
+    let (ll_null, mut grad, mut neg_hess, _, _) = eval_all(&beta, false);
     let mut ll = ll_null;
     let mut converged = max_abs(&grad) <= cfg.tol;
     let mut iters = 0_usize;
 
     while !converged && iters < cfg.max_iter {
         iters += 1;
-        // Solve (-H) * step = grad; add tiny ridge only if numerically needed
-        let step = match solve_linear_system(&neg_hess, &grad, k_kept) {
-            Ok(s) => s,
-            Err(_) => {
-                let mut reg = neg_hess.clone();
-                let diag_scale = (0..k_kept)
-                    .map(|j| reg[j * k_kept + j].abs())
-                    .fold(1.0_f64, f64::max);
-                let ridge = 1e-8 * diag_scale;
-                for j in 0..k_kept {
-                    reg[j * k_kept + j] += ridge;
-                }
-                solve_linear_system(&reg, &grad, k_kept)?
-            }
-        };
-
+        let step = solve_linear_system(&neg_hess, &grad, k_kept)?;
         let slope: f64 = dot(&grad, &step);
         if !slope.is_finite() || slope < 0.0 {
             return Err(XtlogitError::SingularMatrix(
@@ -409,8 +452,12 @@ pub fn fit_clogit(data: &PanelBinaryData, cfg: &ClogitConfig) -> Result<ClogitRe
             for j in 0..k_kept {
                 next_beta[j] = beta[j] + alpha * step[j];
             }
-            let (cand_ll, _, _, _) = eval_all(&next_beta, false, false);
-            if cand_ll.is_finite() && cand_ll >= ll + 1e-4 * alpha * slope - 1e-12 {
+            let (cand_ll, g, h, _, _) = eval_all(&next_beta, false);
+            if cand_ll.is_finite()
+                && cand_ll >= ll + 1e-4 * alpha * slope - 8. * f64::EPSILON * ll.abs()
+            {
+                grad = g;
+                neg_hess = h;
                 ll = cand_ll;
                 beta = next_beta;
                 accepted = true;
@@ -426,11 +473,10 @@ pub fn fit_clogit(data: &PanelBinaryData, cfg: &ClogitConfig) -> Result<ClogitRe
             });
         }
 
-        let (_, g_new, h_new, _) = eval_all(&beta, true, false);
-        grad = g_new;
-        neg_hess = h_new;
         let step_norm = alpha * max_abs(&step);
-        if max_abs(&grad) <= cfg.tol || step_norm <= cfg.tol * 1e-2 {
+        if max_abs(&step) <= cfg.tol.sqrt()
+            && (max_abs(&grad) <= cfg.tol || step_norm <= cfg.tol * 1e-2)
+        {
             converged = true;
         }
     }
@@ -443,67 +489,12 @@ pub fn fit_clogit(data: &PanelBinaryData, cfg: &ClogitConfig) -> Result<ClogitRe
         });
     }
 
-    // Final evaluation with panel scores for VCE computation
-    let (_, _, neg_hess, panel_scores) = eval_all(&beta, true, cfg.vce != VceKind::Oim);
     let bread = invert_matrix(&neg_hess, k_kept)?;
-
-    let vce_matrix = match cfg.vce {
-        VceKind::Oim => bread,
-        VceKind::Opg => {
-            let mut opg = vec![0.0; k_kept * k_kept];
-            for s in &panel_scores {
-                for r in 0..k_kept {
-                    for c in 0..k_kept {
-                        opg[r * k_kept + c] += s[r] * s[c];
-                    }
-                }
-            }
-            invert_matrix(&opg, k_kept)?
-        }
-        VceKind::RobustHc1 => {
-            let n_p = panel_scores.len();
-            let scale = if n_p > 1 {
-                (n_p as f64) / ((n_p - 1) as f64)
-            } else {
-                1.0
-            };
-            let mut meat = vec![0.0; k_kept * k_kept];
-            for s in &panel_scores {
-                for r in 0..k_kept {
-                    for c in 0..k_kept {
-                        meat[r * k_kept + c] += scale * s[r] * s[c];
-                    }
-                }
-            }
-            sandwich(&bread, &meat, k_kept)
-        }
-        VceKind::Cluster => {
-            let mut cluster_sums: std::collections::BTreeMap<usize, Vec<f64>> =
-                std::collections::BTreeMap::new();
-            for (idx, s) in panel_scores.iter().enumerate() {
-                let cid = packed_clusters[idx];
-                let entry = cluster_sums.entry(cid).or_insert_with(|| vec![0.0; k_kept]);
-                for j in 0..k_kept {
-                    entry[j] += s[j];
-                }
-            }
-            let m_c = cluster_sums.len();
-            let scale = if m_c > 1 {
-                (m_c as f64) / ((m_c - 1) as f64)
-            } else {
-                1.0
-            };
-            let mut meat = vec![0.0; k_kept * k_kept];
-            for s in cluster_sums.values() {
-                for r in 0..k_kept {
-                    for c in 0..k_kept {
-                        meat[r * k_kept + c] += scale * s[r] * s[c];
-                    }
-                }
-            }
-            let _ = mat_mul;
-            sandwich(&bread, &meat, k_kept)
-        }
+    let vce_matrix = if cfg.vce == VceKind::Oim {
+        bread
+    } else {
+        let (_, _, _, scores, infos) = eval_all(&beta, true);
+        crate::inference::covariance(cfg.vce, &bread, scores, infos, &packed_clusters, k_kept)?
     };
 
     let odds_ratios: Vec<f64> = beta.iter().map(|&b| b.exp()).collect();

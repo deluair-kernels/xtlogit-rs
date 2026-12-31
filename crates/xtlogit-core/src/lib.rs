@@ -1,10 +1,10 @@
 //! `xtlogit-core`: Pure-Rust, zero-dependency binary panel econometrics.
 //!
-//! Implements the complete panel binary-choice suite:
+//! Panel binary-choice estimators:
 //! - Chamberlain (1980) conditional fixed-effects logit (`xtlogit, fe` / `clogit`) via
 //!   log-space Krailo-Pike / Howard recursive elementary symmetric polynomials;
 //! - Butler-Moffitt & Rabe-Hesketh adaptive Gauss-Hermite quadrature random-effects
-//!   models (`xtlogit, re`, `xtprobit, re`, `xtcloglog, re`) with exact log-likelihood,
+//!   models (`xtlogit, re`, `xtprobit, re`, `xtcloglog, re`) with quadrature log-likelihood,
 //!   `rho`, and LR test vs pooled;
 //! - Mundlak-Chamberlain correlated random effects (`CreMode::MundlakMeans`,
 //!   `CreMode::ChamberlainProjection`);
@@ -21,6 +21,7 @@ pub mod bias_hdfe;
 pub mod clogit;
 pub mod error;
 pub mod gee;
+mod inference;
 pub mod linalg;
 pub mod mundlak;
 pub mod panel;

@@ -1,607 +1,494 @@
-"""Idempotent benchmark runner for xtlogit-rs (Silicon ARM64+NEON, Pure Rust, C -O3, Python, R)."""
-
-from __future__ import annotations
+"""Measure the same exact conditional logit and OIM standard errors on NLS panels."""
 
 import argparse
-import datetime as dt
+import csv
+import datetime
+import hashlib
 import json
 import math
 import os
-import pathlib
-import re
+import platform
 import statistics
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-DATA_BIN = ROOT / "data" / "xtlogit_scale_20k.bin"
-SI_BIN = ROOT / "build" / "silicon_xtlogit"
-C_BIN = ROOT / "build" / "c_xtlogit"
-RS_BIN = ROOT / "target" / "release" / "xtlogit"
-DEFAULT_OUT = ROOT / "benchmarks" / "results.json"
+import numpy as np
+import scipy
 
-
-def parse_kv(text: str) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for line in text.strip().splitlines():
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        try:
-            out[k.strip()] = float(v.strip())
-        except ValueError:
-            pass
-    return out
-
-
-def parse_rss_mib(stderr_text: str) -> float:
-    m = re.search(r"(\d+)\s+maximum resident set size", stderr_text)
-    if not m:
-        return 0.0
-    return round(int(m.group(1)) / (1024.0 * 1024.0), 3)
+ROOT = Path(__file__).resolve().parents[1]
+os.chdir(ROOT)
+SOURCE = ROOT / "data/nlswork.csv"
+STATA = os.getenv("STATA", "/Applications/StataNow/StataSE.app/Contents/MacOS/stata-se")
+R = os.getenv("RSCRIPT", "/opt/homebrew/bin/Rscript")
+RUST = ROOT / "target/release/xtlogit"
+C = ROOT / "build/c_xtlogit"
+COLS = ["age", "tenure", "south"]
+ENV = os.environ.copy()
+for key in [
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+]:
+    ENV[key] = "1"
 
 
-def single_thread_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["OMP_NUM_THREADS"] = "1"
-    env["OPENBLAS_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
-    env["VECLIB_MAXIMUM_THREADS"] = "1"
-    env["NUMEXPR_NUM_THREADS"] = "1"
-    return env
+def checksum(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def run_timed_cmd(cmd: list[str], runs: int, warmup: int, env: dict[str, str]) -> dict[str, object]:
-    for _ in range(warmup):
-        subprocess.check_call(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def prepare(folder, copies):
+    with SOURCE.open() as f:
+        rows = [
+            [float(row[c]) for c in ["idcode", "year", "union", *COLS]]
+            for row in csv.DictReader(f)
+            if all(row.values())
+        ]
+    orig = np.array(rows)
+    data = np.tile(orig, (copies, 1))
+    data[:, 0] += np.repeat(np.arange(copies) * int(orig[:, 0].max() + 1), len(orig))
+    bounds = np.r_[0, 1 + np.flatnonzero(np.diff(data[:, 0])), len(data)]
+    n = len(data)
+    groups = len(bounds) - 1
+    f = folder / "panel.csv"
+    b = folder / "panel.bin"
+    np.savetxt(
+        f,
+        data,
+        delimiter=",",
+        fmt="%.17g",
+        header="panel_id,time_id,y,age,tenure,south",
+        comments="",
+    )
+    b.write_bytes(
+        struct.pack("<8s6Qd", b"XTLOGT01", n, 3, groups, 12, 1, 100, 1e-9)
+        + data[:, 3:].astype("<f8").tobytes()
+        + data[:, 2].astype("<f8").tobytes()
+        + bounds.astype("<u8").tobytes()
+        + data[:, 1].astype("<u4").tobytes()
+    )
+    counts = np.add.reduceat(data[:, 2], bounds[:-1])
+    active = (counts > 0) & (counts < np.diff(bounds))
+    return {
+        "copies": copies,
+        "rows": n,
+        "panels": groups,
+        "used": int(np.diff(bounds)[active].sum()),
+        "switchers": int(active.sum()),
+        "csv_sha256": checksum(f),
+        "binary_sha256": checksum(b),
+    }
 
-    wall_times_ms: list[float] = []
-    last_kv: dict[str, float] = {}
-    for _ in range(runs):
-        t0 = time.perf_counter_ns()
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        t1 = time.perf_counter_ns()
-        wall_times_ms.append((t1 - t0) / 1e6)
-        last_kv = parse_kv(proc.stdout)
 
-    rss_proc = subprocess.run(
-        ["/usr/bin/time", "-l", *cmd],
-        env=env,
+def commands(folder):
+    return {
+        "Rust": [RUST, "bench-bin", "panel.bin"],
+        "Clang": [C, "panel.bin", "--moments"],
+        "Clang reference": [C, "panel.bin"],
+        "Stata": [STATA, "-b", "do", ROOT / "benchmarks/bench_stata.do", "panel.csv"],
+        "R": [R, "--vanilla", ROOT / "benchmarks/bench_r.R", "panel.csv"],
+        "Python": [sys.executable, ROOT / "benchmarks/bench_python.py", "panel.csv"],
+    }
+
+
+def run(folder, name, cmd):
+    start = time.perf_counter_ns()
+    p = subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
+        env={**ENV, "XTLOGIT_THREADS": "1" if name == "Rust serial" else "8"},
+        cwd=folder,
         check=True,
+        timeout=180,
     )
-    peak_rss_mib = parse_rss_mib(rss_proc.stderr)
-
-    return {
-        "median_ms": round(statistics.median(wall_times_ms), 3),
-        "min_ms": round(min(wall_times_ms), 3),
-        "max_ms": round(max(wall_times_ms), 3),
-        "peak_rss_mib": peak_rss_mib,
-        "threads": 1,
-        "kv": last_kv,
-    }
-
-
-def write_python_baseline_script(path: pathlib.Path) -> None:
-    code = '''import math, struct, sys, time
-import numpy as np
-from scipy.optimize import minimize
-
-fixture = sys.argv[1]
-raw = open(fixture, "rb").read()
-magic, n_obs, k_covs, n_panels, n_quad, mode, max_iter, tol = struct.unpack("<8s6Qd", raw[:64])
-assert magic == b"XTLOGT01"
-off = 64
-x = np.frombuffer(raw, dtype="<f8", count=n_obs * k_covs, offset=off).reshape(n_obs, k_covs).copy()
-off += n_obs * k_covs * 8
-y = np.frombuffer(raw, dtype="<f8", count=n_obs, offset=off).copy()
-off += n_obs * 8
-offsets = np.frombuffer(raw, dtype="<u8", count=n_panels + 1, offset=off).copy()
-
-nodes, weights = np.polynomial.hermite.hermgauss(n_quad)
-log_pw = np.log(weights) - 0.5 * math.log(math.pi)
-sqrt2 = math.sqrt(2.0)
-
-# Pre-slice panel views and detect balanced panels for vectorized evaluation
-t_lens = np.diff(offsets)
-balanced = bool(np.all(t_lens == t_lens[0]))
-t_len = int(t_lens[0]) if balanced else 0
-if balanced:
-    x_p = x.reshape(n_panels, t_len, k_covs)
-    y_p = y.reshape(n_panels, t_len)
-
-def pooled_init():
-    beta = np.zeros(k_covs)
-    for _ in range(30):
-        eta = np.clip(x @ beta, -30.0, 30.0)
-        p = 1.0 / (1.0 + np.exp(-eta))
-        w = np.maximum(p * (1.0 - p), 1e-12)
-        g = x.T @ (y - p)
-        h = (x * w[:, None]).T @ x + 1e-8 * np.eye(k_covs)
-        step = np.linalg.solve(h, g)
-        beta += step
-        if np.max(np.abs(step)) < 1e-10:
-            break
-    return beta
-
-def eval_obj_and_grad(theta):
-    beta = theta[:k_covs]
-    psi = float(np.clip(theta[k_covs], -14.0, 6.0))
-    sig = math.exp(psi)
-    sig2 = sig * sig
-    xb = x @ beta
-    if balanced:
-        xb_p = xb.reshape(n_panels, t_len)
-        u = np.zeros(n_panels)
-        for _ in range(15):
-            eta = xb_p + sig * u[:, None]
-            p = 1.0 / (1.0 + np.exp(-np.clip(eta, -35.0, 35.0)))
-            gi = y_p - p
-            hi = p * (1.0 - p)
-            h1 = -u + sig * np.sum(gi, axis=1)
-            h2 = 1.0 + sig2 * np.sum(hi, axis=1)
-            step = h1 / np.maximum(h2, 1.0)
-            u += step
-            if np.max(np.abs(step)) <= 1e-12:
-                break
-        eta = xb_p + sig * u[:, None]
-        p = 1.0 / (1.0 + np.exp(-np.clip(eta, -35.0, 35.0)))
-        hi = p * (1.0 - p)
-        tau = 1.0 / np.sqrt(1.0 + sig2 * np.sum(hi, axis=1))
-        u_iq = u[:, None] + sqrt2 * tau[:, None] * nodes[None, :]
-        shift = sig * u_iq
-        eta_q = xb_p[:, :, None] + shift[:, None, :]
-        mu_q = 1.0 / (1.0 + np.exp(-np.clip(eta_q, -35.0, 35.0)))
-        gi_q = np.sum(y_p[:, :, None] * eta_q - np.logaddexp(0.0, eta_q), axis=1)
-        lt = log_pw[None, :] + gi_q - 0.5 * u_iq * u_iq + (nodes * nodes)[None, :]
-        m = np.max(lt, axis=1, keepdims=True)
-        ex = np.exp(lt - m)
-        s = np.sum(ex, axis=1)
-        ll = float(np.sum(np.log(tau) + m[:, 0] + np.log(s)))
-        omega = ex / s[:, None]
-        res_q = y_p[:, :, None] - mu_q
-        # grad_beta: sum_g sum_q omega_{g,q} sum_t res_{g,t,q} * x_{g,t}
-        w_res = np.einsum("gq,gtq->gt", omega, res_q)
-        g_beta = np.einsum("gt,gtk->k", w_res, x_p)
-        g_psi = float(np.sum(omega * shift * np.sum(res_q, axis=1)))
-        return -ll, -np.append(g_beta, g_psi)
-    raise NotImplementedError("unexpected unbalanced benchmark")
-
-t0 = time.perf_counter()
-b0 = pooled_init()
-best_th = None
-best_val = 1e300
-for psi0 in (-2.0, -0.8, 0.0, 0.7):
-    th = np.append(b0, psi0)
-    val, _ = eval_obj_and_grad(th)
-    if val < best_val:
-        best_val = val
-        best_th = th
-res = minimize(eval_obj_and_grad, best_th, jac=True, method="BFGS", options={"gtol": tol, "maxiter": max_iter})
-# Central finite-difference OIM Hessian matching Silicon / C / Rust
-dim = k_covs + 1
-hess = np.zeros((dim, dim))
-for j in range(dim):
-    h_j = 1e-5 * max(1.0, abs(float(res.x[j])))
-    tp = res.x.copy(); tp[j] += h_j
-    tm = res.x.copy(); tm[j] -= h_j
-    _, gp = eval_obj_and_grad(tp)
-    _, gm = eval_obj_and_grad(tm)
-    hess[:, j] = (gp - gm) / (2.0 * h_j)
-hess = 0.5 * (hess + hess.T)
-se = np.sqrt(np.diag(np.linalg.inv(hess)))
-elapsed_ms = (time.perf_counter() - t0) * 1000.0
-print(f"LL={-res.fun:.12f}")
-print(f"SIGMA_U={math.exp(float(res.x[k_covs])):.12f}")
-for j in range(k_covs):
-    print(f"BETA_{j}={float(res.x[j]):.12f}")
-for j in range(dim):
-    print(f"SE_{j}={float(se[j]):.12f}")
-print(f"ELAPSED_MS={elapsed_ms:.6f}")
-'''
-    path.write_text(code, encoding="utf-8")
+    wall = (time.perf_counter_ns() - start) / 1e6
+    if name == "Rust panel":
+        r = json.loads(p.stdout)
+        assert r["converged"] and not p.stderr.strip()
+        v = {"ELAPSED_MS": r["fit_ms"]}
+        for j, param in enumerate(r["params"]):
+            if param["name"] == "/lnsig2u":
+                continue
+            v[f"BETA_{j}"] = param["estimate"]
+            v[f"SE_{j}"] = param["std_error"]
+        if r["model"] != "pa":
+            assert r["nquad"] == 24 and r["score_norm"] <= 1e-9
+            v["RHO"] = r["rho"]
+            v["LL"] = r["log_likelihood"]
+        return v, wall
+    raw = (
+        (folder / Path(cmd[3]).with_suffix(".log").name).read_text()
+        if name == "Stata"
+        else p.stdout
+    )
+    v = {}
+    for line in raw.splitlines():
+        k, _, value = line.partition("=")
+        try:
+            v[k.strip()] = float(value)
+        except ValueError:
+            pass
+    if v.get("CONVERGED") != 1 or v.get("ELAPSED_MS", 0) <= 0 or p.stderr.strip():
+        raise ValueError((name, p.stderr, raw[-650:]))
+    return v, wall
 
 
-def write_r_baseline_script(path: pathlib.Path) -> None:
-    code = r'''args <- commandArgs(trailingOnly = TRUE)
-fixture <- args[1]
-con <- file(fixture, "rb")
-magic <- rawToChar(readBin(con, "raw", n = 8))
-stopifnot(magic == "XTLOGT01")
-hdr_u <- readBin(con, "integer", n = 6, size = 8, endian = "little")
-# Note: in R, 64-bit ints map safely for sizes up to 2^31-1; read raw for 64-bit exact if needed
-# Re-read using double/int pairs for clean portability
-seek(con, 8)
-read_u64 <- function(c) {
-  lo <- readBin(c, "integer", n = 1, size = 4, signed = TRUE, endian = "little")
-  hi <- readBin(c, "integer", n = 1, size = 4, signed = TRUE, endian = "little")
-  lo_d <- ifelse(lo < 0, as.numeric(lo) + 2^32, as.numeric(lo))
-  hi_d <- ifelse(hi < 0, as.numeric(hi) + 2^32, as.numeric(hi))
-  lo_d + hi_d * 2^32
-}
-n_obs <- read_u64(con)
-k_covs <- read_u64(con)
-n_panels <- read_u64(con)
-n_quad <- read_u64(con)
-mode <- read_u64(con)
-max_iter <- read_u64(con)
-tol <- readBin(con, "double", n = 1, size = 8, endian = "little")
-x_vec <- readBin(con, "double", n = n_obs * k_covs, size = 8, endian = "little")
-y_vec <- readBin(con, "double", n = n_obs, size = 8, endian = "little")
-close(con)
-
-x_mat <- matrix(x_vec, nrow = n_obs, ncol = k_covs, byrow = TRUE)
-t_len <- n_obs / n_panels
-stopifnot(t_len * n_panels == n_obs)
-
-# Exact Gauss-Hermite nodes and weights via Golub-Welsch tridiagonal eigendecomposition
-gauss_hermite_gw <- function(n) {
-  j <- seq_len(n - 1)
-  off <- sqrt(j / 2)
-  tri <- matrix(0, n, n)
-  for (m in seq_len(n - 1)) {
-    tri[m, m + 1] <- off[m]
-    tri[m + 1, m] <- off[m]
-  }
-  eg <- eigen(tri, symmetric = TRUE)
-  ord <- order(eg$values)
-  nodes <- eg$values[ord]
-  weights <- sqrt(pi) * (eg$vectors[1, ord]^2)
-  list(nodes = nodes, weights = weights)
-}
-
-gh <- gauss_hermite_gw(n_quad)
-nodes <- gh$nodes
-log_pw <- log(gh$weights) - 0.5 * log(pi)
-sqrt2 <- sqrt(2.0)
-
-y_p <- matrix(y_vec, nrow = n_panels, ncol = t_len, byrow = TRUE)
-
-t0 <- proc.time()[[3]]
-# Pooled logistic warm start
-beta0 <- rep(0.0, k_covs)
-for (it in 1:30) {
-  eta <- pmin(pmax(as.vector(x_mat %*% beta0), -30), 30)
-  p <- 1 / (1 + exp(-eta))
-  w <- pmax(p * (1 - p), 1e-12)
-  g <- crossprod(x_mat, y_vec - p)
-  h <- crossprod(x_mat, x_mat * w) + diag(1e-8, k_covs)
-  step <- solve(h, g)
-  beta0 <- beta0 + as.vector(step)
-  if (max(abs(step)) < 1e-10) break
-}
-
-eval_cache <- new.env(parent = emptyenv())
-eval_cache$theta <- NULL
-eval_cache$val <- NULL
-eval_cache$grad <- NULL
-
-compute_agq <- function(theta) {
-  if (!is.null(eval_cache$theta) && isTRUE(all.equal(theta, eval_cache$theta, tolerance = 0))) {
-    return(list(val = eval_cache$val, grad = eval_cache$grad))
-  }
-  beta <- theta[1:k_covs]
-  psi <- min(max(theta[k_covs + 1], -14.0), 6.0)
-  sig <- exp(psi)
-  sig2 <- sig * sig
-  xb_p <- matrix(as.vector(x_mat %*% beta), nrow = n_panels, ncol = t_len, byrow = TRUE)
-
-  u <- rep(0.0, n_panels)
-  for (it in 1:15) {
-    eta <- xb_p + sig * u
-    eta_c <- pmin(pmax(eta, -35), 35)
-    p <- 1 / (1 + exp(-eta_c))
-    h1 <- -u + sig * rowSums(y_p - p)
-    h2 <- 1.0 + sig2 * rowSums(p * (1 - p))
-    step <- h1 / pmax(h2, 1.0)
-    u <- u + step
-    if (max(abs(step)) <= 1e-12) break
-  }
-  eta <- xb_p + sig * u
-  eta_c <- pmin(pmax(eta, -35), 35)
-  p <- 1 / (1 + exp(-eta_c))
-  tau <- 1.0 / sqrt(1.0 + sig2 * rowSums(p * (1 - p)))
-
-  log_terms <- matrix(0.0, nrow = n_panels, ncol = n_quad)
-  sum_res <- matrix(0.0, nrow = n_panels, ncol = n_quad)
-  shift_mat <- matrix(0.0, nrow = n_panels, ncol = n_quad)
-  w_obs <- matrix(0.0, nrow = n_panels, ncol = t_len)
-
-  # First pass for log_terms
-  u_iq_mat <- outer(u, rep(1, n_quad)) + outer(sqrt2 * tau, nodes)
-  shift_mat <- sig * u_iq_mat
-  for (q in seq_len(n_quad)) {
-    eta_q <- xb_p + shift_mat[, q]
-    l1p <- ifelse(eta_q > 0, eta_q + log1p(exp(-eta_q)), log1p(exp(eta_q)))
-    g_iq <- rowSums(y_p * eta_q - l1p)
-    log_terms[, q] <- log_pw[q] + g_iq - 0.5 * u_iq_mat[, q]^2 + nodes[q]^2
-  }
-  max_lt <- apply(log_terms, 1, max)
-  ex <- exp(log_terms - max_lt)
-  s_lt <- rowSums(ex)
-  ll <- sum(log(tau) + max_lt + log(s_lt))
-  omega <- ex / s_lt
-
-  g_psi <- 0.0
-  for (q in seq_len(n_quad)) {
-    eta_q <- xb_p + shift_mat[, q]
-    mu_q <- 1 / (1 + exp(-pmin(pmax(eta_q, -35), 35)))
-    res_q <- y_p - mu_q
-    w_obs <- w_obs + res_q * omega[, q]
-    g_psi <- g_psi + sum(omega[, q] * shift_mat[, q] * rowSums(res_q))
-  }
-  w_flat <- as.vector(t(w_obs))
-  g_beta <- as.vector(crossprod(x_mat, w_flat))
-
-  eval_cache$theta <- theta
-  eval_cache$val <- -ll
-  eval_cache$grad <- -c(g_beta, g_psi)
-  list(val = eval_cache$val, grad = eval_cache$grad)
-}
-
-best_th <- c(beta0, 0.0)
-best_val <- 1e300
-for (psi0 in c(-2.0, -0.8, 0.0, 0.7)) {
-  th <- c(beta0, psi0)
-  v <- compute_agq(th)$val
-  if (v < best_val) {
-    best_val <- v
-    best_th <- th
-  }
-}
-
-opt <- optim(
-  par = best_th,
-  fn = function(th) compute_agq(th)$val,
-  gr = function(th) compute_agq(th)$grad,
-  method = "BFGS",
-  control = list(reltol = 1e-12, abstol = tol, maxit = max_iter)
-)
-dim <- k_covs + 1
-hess <- matrix(0.0, dim, dim)
-for (j in seq_len(dim)) {
-  h_j <- 1e-5 * max(1.0, abs(opt$par[j]))
-  tp <- opt$par; tp[j] <- tp[j] + h_j
-  tm <- opt$par; tm[j] <- tm[j] - h_j
-  gp <- compute_agq(tp)$grad
-  gm <- compute_agq(tm)$grad
-  hess[, j] <- (gp - gm) / (2.0 * h_j)
-}
-hess <- 0.5 * (hess + t(hess))
-se <- sqrt(diag(solve(hess)))
-elapsed_ms <- (proc.time()[[3]] - t0) * 1000.0
-cat(sprintf("LL=%.12f\n", -opt$value))
-cat(sprintf("SIGMA_U=%.12f\n", exp(opt$par[k_covs + 1])))
-for (j in seq_len(k_covs)) {
-  cat(sprintf("BETA_%d=%.12f\n", j - 1, opt$par[j]))
-}
-for (j in seq_len(dim)) {
-  cat(sprintf("SE_%d=%.12f\n", j - 1, se[j]))
-}
-cat(sprintf("ELAPSED_MS=%.6f\n", elapsed_ms))
-'''
-    path.write_text(code, encoding="utf-8")
+FIELDS = ["LL", *(f"BETA_{j}" for j in range(3)), *(f"SE_{j}" for j in range(3))]
+RECEIPT = ROOT / "benchmarks/results.json"
 
 
-def inspect_silicon_stats() -> dict[str, object]:
-    raw_bytes = SI_BIN.stat().st_size
-    dis = subprocess.check_output(["otool", "-tvj", str(SI_BIN)], text=True)
-    insns = 0
-    neon_insns = 0
-    for line in dis.splitlines():
-        if re.match(r"^[0-9a-f]{16}\s", line):
-            insns += 1
-            if ".2d" in line or ".4s" in line or ".16b" in line or ".8b" in line:
-                neon_insns += 1
-    return {
-        "binary_bytes": raw_bytes,
-        "binary_kib": round(raw_bytes / 1024.0, 3),
-        "instructions": insns,
-        "neon_instructions": neon_insns,
-    }
+def output(*cmd):
+    return subprocess.check_output(cmd, text=True, env=ENV).strip()
 
 
-def run_all() -> dict[str, object]:
-    raw_hdr = DATA_BIN.read_bytes()[:64]
-    magic, n_obs, k_covs, n_panels, n_quad, mode, max_iter, tol = struct.unpack("<8s6Qd", raw_hdr)
-    if magic != b"XTLOGT01" or mode != 0:
-        raise RuntimeError(f"unexpected benchmark fixture metadata: magic={magic!r}, mode={mode}")
-
-    env = single_thread_env()
-
-    si = run_timed_cmd([str(SI_BIN), str(DATA_BIN)], runs=3, warmup=1, env=env)
-    c_res = run_timed_cmd([str(C_BIN), str(DATA_BIN)], runs=3, warmup=1, env=env)
-    rs = run_timed_cmd([str(RS_BIN), "bench-bin", str(DATA_BIN)], runs=3, warmup=1, env=env)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = pathlib.Path(tmpdir)
-        py_script = tmp / "py_xtlogit_bench.py"
-        r_script = tmp / "r_xtlogit_bench.R"
-        write_python_baseline_script(py_script)
-        write_r_baseline_script(r_script)
-
-        py = run_timed_cmd([sys.executable, str(py_script), str(DATA_BIN)], runs=3, warmup=1, env=env)
-        r_bench = run_timed_cmd(["Rscript", str(r_script), str(DATA_BIN)], runs=3, warmup=1, env=env)
-
-    # Parity across Silicon, C, Rust (plus verify Python & R MLE match)
-    si_kv = si["kv"]
-    c_kv = c_res["kv"]
-    rs_kv = rs["kv"]
-    py_kv = py["kv"]
-    r_kv = r_bench["kv"]
-    assert isinstance(si_kv, dict)
-    assert isinstance(c_kv, dict)
-    assert isinstance(rs_kv, dict)
-    assert isinstance(py_kv, dict)
-    assert isinstance(r_kv, dict)
-
-    keys_to_check = ["LL", "SIGMA_U", *[f"BETA_{j}" for j in range(k_covs)]]
-    max_abs_diff = 0.0
-    max_rel_diff = 0.0
-    for k in keys_to_check:
-        vals = [si_kv[k], c_kv[k], rs_kv[k]]
-        ref = c_kv[k]
-        for v in vals:
-            ad = abs(v - ref)
-            rd = ad / max(abs(ref), 1e-12)
-            max_abs_diff = max(max_abs_diff, ad)
-            max_rel_diff = max(max_rel_diff, rd)
-        # Also verify Python and R converge to the same MLE
-        if abs(py_kv[k] - ref) > 1e-4 or abs(r_kv[k] - ref) > 1e-4:
-            raise RuntimeError(
-                f"baseline divergence on {k}: c={ref}, py={py_kv[k]}, r={r_kv[k]}"
+def measure(folder, copies, runs):
+    workload = prepare(folder, copies)
+    engines = workload["engines"] = {}
+    cmds = commands(folder)
+    if copies > 1:
+        cmds["Rust serial"] = cmds["Rust"]
+    for i in range(runs):
+        names = list(cmds)
+        for name in names[i % len(names) :] + names[: i % len(names)]:
+            v, wall = run(folder, name, cmds[name])
+            if "N_USED" in v:
+                assert v["N_USED"] == workload["used"]
+            if name == "Stata":
+                workload["stata_version"] = v["STATA_VERSION"]
+            fit = {k: v[k] for k in FIELDS}
+            row = engines.setdefault(
+                name, {"compute_ms": [], "wall_ms": [], "fit": fit}
             )
+            assert all(
+                math.isfinite(value) and abs(value - row["fit"][k]) <= 1e-10
+                for k, value in fit.items()
+            ), (name, fit)
+            row["compute_ms"].append(v["ELAPSED_MS"])
+            row["wall_ms"].append(wall)
+            for k, value in fit.items():
+                row.setdefault("max_repeat_delta", {})[k] = max(
+                    abs(value - row["fit"][k]),
+                    row.get("max_repeat_delta", {}).get(k, 0.0),
+                )
+        print(f"{workload['rows']} rows, round {i + 1}/{runs}", flush=True)
+    for name, row in engines.items():
+        for metric in ("compute_ms", "wall_ms"):
+            row["median_" + metric] = statistics.median(row[metric])
+        row["abs_delta_vs_rust"] = {
+            key: abs(row["fit"][key] - engines["Rust"]["fit"][key]) for key in FIELDS
+        }
+    return workload
 
-    def strip_kv(d: dict[str, object]) -> dict[str, object]:
-        return {kk: vv for kk, vv in d.items() if kk != "kv"}
 
-    si_med = float(si["median_ms"])
-    c_med = float(c_res["median_ms"])
-    rs_med = float(rs["median_ms"])
-    py_med = float(py["median_ms"])
-    r_med = float(r_bench["median_ms"])
+SPECS = [
+    ("pa", "logit"),
+    ("pa", "probit"),
+    ("re", "logit"),
+    ("re", "probit"),
+    ("re", "cloglog"),
+    ("cre", "logit"),
+]
 
+
+def panel_comparisons(folder, runs, panels):
+    results = {}
+    for model, link in SPECS:
+        key = f"{model} {link}"
+        rust = [
+            RUST,
+            "fit",
+            "--input",
+            "panel.csv",
+            "--model",
+            model,
+            "--link",
+            link,
+            "--intercept",
+            "--nquad",
+            "24",
+            "--corr",
+            "indep",
+        ]
+        stata = [STATA, "-b", "do", ROOT / "benchmarks/bench_panel.do", model, link]
+        pair = {}
+        for i in range(runs):
+            order = [("Rust panel", rust), ("Stata", stata)]
+            for name, cmd in order[::-1] if i % 2 else order:
+                v, wall = run(folder, name, cmd)
+                if name == "Stata":
+                    assert v["N_USED"] == 19007
+                fit = {
+                    k: x
+                    for k, x in v.items()
+                    if k.startswith(("BETA_", "SE_")) or k in ("LL", "RHO")
+                }
+                row = pair.setdefault(
+                    name, {"compute_ms": [], "wall_ms": [], "fit": fit}
+                )
+                assert all(abs(x - row["fit"][k]) <= 1e-10 for k, x in fit.items())
+                row["compute_ms"].append(v["ELAPSED_MS"])
+                row["wall_ms"].append(wall)
+        for row in pair.values():
+            for metric in ("compute_ms", "wall_ms"):
+                row["median_" + metric] = statistics.median(row[metric])
+        results[key] = pair
+        pair["abs_delta"] = panel_delta(key, pair, panels)
+        print(
+            key,
+            "max coefficient gap",
+            max(v for k, v in pair["abs_delta"].items() if k.startswith("BETA")),
+            flush=True,
+        )
+    return results
+
+
+def panel_delta(key, pair, panels):
+    rust = pair["Rust panel"]["fit"]
+    stata = pair["Stata"]["fit"]
+    assert rust.keys() == stata.keys()
     return {
-        "repo": "xtlogit-rs",
-        "crate": "xtlogit",
-        "domain": "econometrics",
-        "measured_at_utc": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "primary_host": "m5",
-        "dataset": {
-            "name": "xtlogit_scale_20k",
-            "model": "xtlogit_re_agq",
-            "n_obs": n_obs,
-            "n_features": k_covs,
-            "n_panels": n_panels,
-            "t_len": n_obs // n_panels,
-            "n_quad": n_quad,
-            "max_iter": max_iter,
-            "tol": tol,
-        },
-        "engines": {
-            "rust_m5": {
-                "version": "0.1.0",
-                "threads": 1,
-                "median_ms": rs["median_ms"],
-                "scale_ms_median": rs["median_ms"],
-                "peak_rss_mib": rs["peak_rss_mib"],
-            },
-            "silicon_m5": {
-                "target": "arm64-apple-darwin-neon",
-                "threads": 1,
-                "median_ms": si["median_ms"],
-                "scale_ms_median": si["median_ms"],
-                "peak_rss_mib": si["peak_rss_mib"],
-            },
-            "c_m5": {
-                "compiler": "clang -O3 -mcpu=native -lm",
-                "threads": 1,
-                "median_ms": c_res["median_ms"],
-                "scale_ms_median": c_res["median_ms"],
-                "peak_rss_mib": c_res["peak_rss_mib"],
-            },
-            "python_m5": {
-                "impl": "numpy+scipy.optimize BFGS",
-                "threads": 1,
-                "median_ms": py["median_ms"],
-                "scale_ms_median": py["median_ms"],
-                "peak_rss_mib": py["peak_rss_mib"],
-            },
-            "r_m5": {
-                "impl": "R stats::optim BFGS + Golub-Welsch AGQ",
-                "threads": 1,
-                "median_ms": r_bench["median_ms"],
-                "scale_ms_median": r_bench["median_ms"],
-                "peak_rss_mib": r_bench["peak_rss_mib"],
-            },
-        },
-        "workloads": {
-            "scale": {
-                "raw_arm64": strip_kv(si),
-                "rust": strip_kv(rs),
-                "c_o3": strip_kv(c_res),
-                "python": strip_kv(py),
-                "r": strip_kv(r_bench),
-            }
-        },
-        "speedups": {
-            "rust_vs_python": round(py_med / rs_med, 2),
-            "rust_vs_r": round(r_med / rs_med, 2),
-            "silicon_vs_python": round(py_med / si_med, 2),
-            "silicon_vs_r": round(r_med / si_med, 2),
-            "silicon_vs_c": round(c_med / si_med, 2),
-            "silicon_vs_rust": round(rs_med / si_med, 2),
-        },
-        "parity": {
-            "max_abs_diff": float(f"{max_abs_diff:.3e}"),
-            "max_rel_diff": float(f"{max_rel_diff:.3e}"),
-        },
-        "silicon": inspect_silicon_stats(),
+        k: abs(
+            v
+            * (
+                math.sqrt(panels / (panels - 1))
+                if key.startswith("pa") and k.startswith("SE")
+                else 1.0
+            )
+            - stata[k]
+        )
+        for k, v in rust.items()
     }
 
 
-def validate_receipt(res: dict[str, object]) -> None:
-    scale = res["workloads"]["scale"]  # type: ignore[index]
-    engines = res["engines"]  # type: ignore[index]
-    for eng, ek in [
-        ("raw_arm64", "silicon_m5"),
-        ("rust", "rust_m5"),
-        ("c_o3", "c_m5"),
-        ("python", "python_m5"),
-        ("r", "r_m5"),
-    ]:
-        med = float(scale[eng]["median_ms"])
-        if not math.isfinite(med) or med <= 0.0:
-            raise AssertionError(f"invalid median_ms for {eng}: {med}")
-        em = engines[ek]
-        for field in ("median_ms", "scale_ms_median", "peak_rss_mib"):
-            val = float(em[field])
-            if not math.isfinite(val) or val <= 0.0:
-                raise AssertionError(f"invalid engines.{ek}.{field}: {val}")
-    max_abs = float(res["parity"]["max_abs_diff"])  # type: ignore[index]
-    if not math.isfinite(max_abs) or max_abs > 1e-10:
-        raise AssertionError(f"parity max_abs_diff={max_abs} > 1e-10")
-    si_bytes = int(res["silicon"]["binary_bytes"])  # type: ignore[index]
-    if si_bytes <= 0 or si_bytes > 65536:
-        raise AssertionError(f"silicon binary_bytes={si_bytes} out of bounds")
+def verify(receipt):
+    assert receipt["sha256"] == checksum(SOURCE)
+    assert checksum(SOURCE) in (ROOT / "data/MANIFEST.md").read_text()
+    for model, link in SPECS:
+        key = f"{model} {link}"
+        pair = receipt["panel"][key]
+        delta = panel_delta(key, pair, receipt["workloads"]["sample"]["panels"])
+        assert delta == pair["abs_delta"]
+        if model == "pa":
+            assert max(delta.values()) <= 1e-10, delta
+        for name in ("Rust panel", "Stata"):
+            for metric in ("compute_ms", "wall_ms"):
+                series = pair[name][metric]
+                assert len(series) == receipt["runs"] and min(series) > 0
+                assert statistics.median(series) == pair[name]["median_" + metric]
+    base = receipt["workloads"]["sample"]["engines"]["Rust"]["fit"]
+    for case, w in receipt["workloads"].items():
+        engines = w["engines"]
+        assert set(engines) == set(commands(None)) | (
+            {"Rust serial"} if case == "stress" else set()
+        )
+        assert w["stata_version"] == 19.5
+        assert (
+            w["rows"] == 19007 * w["copies"]
+            and w["switchers"] == 1235 * w["copies"]
+            and w["used"] == 7522 * w["copies"]
+        )
+        for name, row in engines.items():
+            for metric in ("compute_ms", "wall_ms"):
+                values = row[metric]
+                assert len(values) == receipt["runs"] and all(
+                    math.isfinite(t) and t > 0 for t in values
+                )
+                assert statistics.median(values) == row["median_" + metric]
+            for k in FIELDS:
+                gap = abs(row["fit"][k] - engines["Rust"]["fit"][k])
+                assert (
+                    gap == row["abs_delta_vs_rust"][k]
+                    and gap + row["max_repeat_delta"][k] <= 1e-10
+                ), (case, name, k, gap)
+                factor = (
+                    w["copies"]
+                    if k == "LL"
+                    else (1 / math.sqrt(w["copies"]) if k.startswith("SE") else 1.0)
+                )
+                assert abs(row["fit"][k] - base[k] * factor) <= 1e-10, (
+                    name,
+                    k,
+                    row["fit"][k],
+                    base[k] * factor,
+                )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Run xtlogit-rs benchmarks")
-    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
-    parser.add_argument("--check", action="store_true", help="Verify benchmark & receipt without overwriting results.json")
-    args = parser.parse_args()
+def tables(r):
+    sample = r["workloads"]["sample"]
+    est = sample["engines"]["Rust"]["fit"]
+    lines = ["| Covariate | Log odds | OIM SE | Odds ratio |", "|---|---:|---:|---:|"]
+    for j, x in enumerate(COLS):
+        b = est[f"BETA_{j}"]
+        se = est[f"SE_{j}"]
+        lines.append(f"| {x} | {b:.8f} | {se:.8f} | {math.exp(b):.6f} |")
+    lines.extend(
+        [
+            "",
+            "## Same-host conditional logit",
+            "",
+            "| Input rows | Engine | Fit ms | Wall ms | Fit / Rust | Max abs Δβ | Max abs ΔSE | Abs ΔLL |",
+            "|---:|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for w in r["workloads"].values():
+        engines = w["engines"]
+        for name, row in engines.items():
+            d = row["abs_delta_vs_rust"]
+            b = max(d[f"BETA_{j}"] for j in range(3))
+            se = max(d[f"SE_{j}"] for j in range(3))
+            ms = row["median_compute_ms"]
+            ratio = ms / engines["Rust"]["median_compute_ms"]
+            lines.append(
+                f"| {w['rows']:,} | {name} | {ms:.3f} | {row['median_wall_ms']:.3f} | {ratio:.2f}× | {b:.3g} | {se:.3g} | {d['LL']:.3g} |"
+            )
+    lines.extend(
+        [
+            "",
+            "## Additional Stata comparisons",
+            "",
+            "| Model | Rust fit ms | Rust wall ms | Stata fit ms | Stata wall ms | Fit / Rust | Max abs Δβ | Max abs ΔSE | Abs ΔLL | Abs Δρ |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for key, pair in r["panel"].items():
+        a, b = pair["Rust panel"], pair["Stata"]
+        d = pair["abs_delta"]
+        beta = max(v for k, v in d.items() if k.startswith("BETA"))
+        se = max(v for k, v in d.items() if k.startswith("SE"))
+        ll = f"{d['LL']:.3g}" if "LL" in d else "n/a"
+        rho = f"{d['RHO']:.3g}" if "RHO" in d else "n/a"
+        lines.append(
+            f"| {key} | {a['median_compute_ms']:.3f} | {a['median_wall_ms']:.3f} | {b['median_compute_ms']:.3f} | {b['median_wall_ms']:.3f} | {b['median_compute_ms'] / a['median_compute_ms']:.2f}× | {beta:.3g} | {se:.3g} | {ll} | {rho} |"
+        )
+    return "\n".join(lines)
 
+
+def verify_input(reference):
+    args = [
+        RUST,
+        "fit",
+        "--model",
+        "fe",
+        "--panel-col",
+        "idcode",
+        "--time-col",
+        "year",
+        "--y-col",
+        "union",
+        "--input",
+    ]
+    with SOURCE.open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 28534 and len(rows[0]) == 6
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "panel.json"
+        for row in rows:
+            row["union"] = row["union"] or None
+            row["tenure"] = row["tenure"] or "NaN"
+            row["age_copy"] = row["age"]
+        path.write_text(json.dumps(rows))
+        for source, cols in [(SOURCE, COLS), (path, [*COLS, "age_copy"])]:
+            res = json.loads(output(*args, source, "--x-cols", ",".join(cols)))
+            assert res["converged"] and res["n_obs_used"] == reference["used"]
+            assert res["n_panels_used"] == reference["switchers"]
+            assert res["omitted"] == ([3] if source == path else [])
+            fit = reference["engines"]["Rust"]["fit"]
+            assert abs(res["log_likelihood"] - fit["LL"]) <= 1e-10
+            for j, name in enumerate(COLS):
+                assert res["params"][j]["name"] == name
+                assert abs(res["beta"][j] - fit[f"BETA_{j}"]) <= 1e-10
+                assert abs(res["params"][j]["std_error"] - fit[f"SE_{j}"]) <= 1e-10
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--check", action="store_true")
+    cli.add_argument("--tables", action="store_true")
+    args = cli.parse_args()
+    if args.tables:
+        print(tables(json.loads(RECEIPT.read_text())))
+        return
+    result = {
+        "utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        "sha256": checksum(SOURCE),
+        "host": {
+            "cpu": output("sysctl", "-n", "machdep.cpu.brand_string"),
+            "cores": int(output("sysctl", "-n", "hw.physicalcpu")),
+            "memory_bytes": int(output("sysctl", "-n", "hw.memsize")),
+            "os": output("sw_vers", "-productVersion"),
+            "arch": platform.machine(),
+        },
+        "versions": {
+            "rustc": output("rustc", "--version"),
+            "clang": output("clang", "--version").splitlines()[0],
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "R": output(R, "--version"),
+            "survival": output(
+                R, "--vanilla", "-e", 'cat(as.character(packageVersion("survival")))'
+            ),
+        },
+        "binaries": {
+            p.name: checksum(p) for p in [C, RUST, ROOT / "build/silicon_xtlogit"]
+        },
+        "method": "Exact conditional logit, union on age tenure south, OIM. Fresh process per fit, rotating order. Stata timer includes pooled start. Rust/C read binary, others CSV. BLAS capped at one thread. Rust FE uses 1 thread on sample and up to 8 on stress. Additional panel fits read CSV in both engines. PA SE deltas scale Rust by sqrt(G/(G-1)). RE/CRE use 24 nodes, mode in Rust versus mean/variance in Stata.",
+        "build": "cargo build --release; clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/xtlogit.c -lm -o build/c_xtlogit",
+        "runs": 1 if args.check else 7,
+        "workloads": {},
+    }
+    for case, copies in [("sample", 1), ("stress", 6)]:
+        with tempfile.TemporaryDirectory() as tmp:
+            result["workloads"][case] = measure(Path(tmp), copies, result["runs"])
+            if case == "sample":
+                result["panel"] = panel_comparisons(
+                    Path(tmp), result["runs"], result["workloads"][case]["panels"]
+                )
+    verify(result)
     if args.check:
-        if not DEFAULT_OUT.exists():
-            raise SystemExit(f"missing committed benchmark receipt {DEFAULT_OUT}")
-        committed = json.loads(DEFAULT_OUT.read_text(encoding="utf-8"))
-        validate_receipt(committed)
-        if args.out != DEFAULT_OUT:
-            live = run_all()
-            validate_receipt(live)
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(json.dumps(live, indent=2) + "\n", encoding="utf-8")
-        print(f"Benchmark check OK (silicon={committed['silicon']['binary_bytes']} B, max_abs_diff={committed['parity']['max_abs_diff']})")
-        return 0
-
-    res = run_all()
-    validate_receipt(res)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(res, indent=2))
-    return 0
+        old = json.loads(RECEIPT.read_text())
+        verify(old)
+        verify_input(old["workloads"]["sample"])
+        for key, pair in result["panel"].items():
+            for name in ("Rust panel", "Stata"):
+                for field, v in pair[name]["fit"].items():
+                    assert abs(v - old["panel"][key][name]["fit"][field]) <= 1e-10
+        assert old["runs"] >= 7 and tables(old) in (ROOT / "README.md").read_text()
+        assert (
+            old["binaries"]["silicon_xtlogit"] == result["binaries"]["silicon_xtlogit"]
+        )
+        for case, w in result["workloads"].items():
+            ref = old["workloads"][case]
+            assert all(
+                w[key] == ref[key]
+                for key in (
+                    "csv_sha256",
+                    "binary_sha256",
+                    "panels",
+                    "rows",
+                    "switchers",
+                    "used",
+                    "copies",
+                )
+            )
+            for name, row in w["engines"].items():
+                assert (
+                    max(
+                        abs(row["fit"][k] - ref["engines"][name]["fit"][k])
+                        for k in FIELDS
+                    )
+                    <= 1e-10
+                )
+    else:
+        RECEIPT.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        print(tables(result))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

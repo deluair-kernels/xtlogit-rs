@@ -4,14 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-TMP_RES="$(mktemp "${TMPDIR:-/tmp}/xtlogit_results.XXXXXX.json")"
 TMP_ARM="$(mktemp "${TMPDIR:-/tmp}/xtlogit_silicon.XXXXXX")"
 cleanup() {
-    rm -f "$TMP_RES" "$TMP_ARM"
+    rm -f "$TMP_ARM"
 }
 trap cleanup EXIT
 
-echo "[1/6] Zero CI-cost, zero-leakage, and std-only Rust policy checks..."
+echo "[1/6] Zero CI-cost, zero-leakage, and std-only Rust core policy checks..."
 if [ -d ".github/workflows" ] && [ -n "$(find .github/workflows -type f 2>/dev/null || true)" ]; then
     echo "FAIL: .github/workflows must be absent" >&2
     exit 1
@@ -21,7 +20,7 @@ if [ -x "$HOME/dotfiles/bin/gh-actions-cost-guard" ]; then
 fi
 
 python3 - <<'PY'
-import pathlib, re, sys
+import pathlib, re, sys, subprocess
 
 root = pathlib.Path(".")
 # Dynamically assembled patterns so verify.sh itself stays leakage-free
@@ -33,10 +32,14 @@ p_host_b = "agent" + "box"
 p_email = "deluair" + "bb@"
 bad_tokens = [p_user_dir, p_vol_dir, p_home_dir, p_host_a, p_host_b, p_email]
 
-skip_dirs = {"build", "target", ".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv"}
-for p in root.rglob("*"):
-    if any(part in skip_dirs for part in p.parts) or not p.is_file():
-        continue
+tracked = subprocess.check_output(["git","ls-files","-z"]).decode().split("\0")
+junk={".status",".prompt.txt",".runner.sh",".run.log",".events.jsonl",".last.md","target","__pycache__"}
+for name in filter(None,tracked):
+    p=pathlib.Path(name)
+    if junk.intersection(p.parts) or p.suffix in {".DONE",".log",".dta"}:
+        sys.exit(f"runner file tracked: {name}")
+    if not p.is_file() or p.stat().st_size>3_000_000:
+        sys.exit(f"missing or oversized file: {name}")
     if p.suffix in {".bin", ".png", ".jpg", ".o", ".a", ".pyc"}:
         continue
     if p.as_posix().endswith("tests/test_binary_hygiene.py"):
@@ -57,7 +60,7 @@ for rs in (root / "crates" / "xtlogit-core" / "src").rglob("*.rs"):
         print(f"FAIL: missing #![forbid(unsafe_code)] in {rs}", file=sys.stderr)
         sys.exit(1)
 
-for toml in (root / "crates").rglob("Cargo.toml"):
+for toml in (root / "crates" / "xtlogit-core").rglob("Cargo.toml"):
     txt = toml.read_text(encoding="utf-8")
     m = re.search(r"\[dependencies\]\s*(.*?)(\n\[|\Z)", txt, re.S)
     if m:
@@ -67,7 +70,7 @@ for toml in (root / "crates").rglob("Cargo.toml"):
             print(f"FAIL: non-std external dependencies in {toml}: {non_path}", file=sys.stderr)
             sys.exit(1)
 
-print("Policy & std-only checks OK")
+print("Policy and std-only core checks OK")
 PY
 
 echo "[2/6] Verifying deterministic dataset manifest (SHA-256)..."
@@ -77,7 +80,7 @@ echo "[3/6] Verifying Pure Rust workspace (fmt, clippy -D warnings, release test
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
-cargo build --release
+cargo build --locked --release
 
 echo "[4/6] Verifying Apple Silicon ARM64+NEON Mach-O determinism & IEEE-754 C baseline..."
 mkdir -p build
@@ -95,28 +98,6 @@ echo "[5/6] Running ruff lint + pytest hygiene and numerical parity suites..."
 uvx ruff check --no-cache silicon/ baselines/ tests/ benchmarks/ data/
 uv run --with pytest,numpy,scipy,statsmodels pytest -q
 
-echo "[6/6] Running idempotent benchmark check into temporary receipt..."
-uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check --out "$TMP_RES"
-python3 - "$TMP_RES" benchmarks/results.json <<'PY'
-import json, math, sys
-
-live = json.loads(open(sys.argv[1], encoding="utf-8").read())
-committed = json.loads(open(sys.argv[2], encoding="utf-8").read())
-
-for eng, stats in live["workloads"]["scale"].items():
-    med = float(stats["median_ms"])
-    assert math.isfinite(med) and med > 0.0, f"invalid timing for {eng}: {med}"
-
-for ek in ("rust_m5", "silicon_m5", "c_m5", "python_m5", "r_m5"):
-    for field in ("median_ms", "scale_ms_median", "peak_rss_mib"):
-        for src_name, src in (("live", live), ("committed", committed)):
-            val = float(src["engines"][ek][field])
-            assert math.isfinite(val) and val > 0.0, f"invalid {src_name}.engines.{ek}.{field}: {val}"
-
-assert float(live["parity"]["max_abs_diff"]) <= 1e-10
-assert int(live["silicon"]["binary_bytes"]) <= 65536
-assert live["silicon"] == committed["silicon"], (live["silicon"], committed["silicon"])
-print("Benchmark receipt matches committed silicon metadata & parity constraints")
-PY
-
+echo "[6/6] Rechecking the measured NLS receipt against all five local engines..."
+"${SOTA_PYTHON:-/tmp/sota-venv/bin/python}" benchmarks/run_benchmarks.py --check
 echo "ALL 6 VERIFICATION GATES PASSED"

@@ -22,6 +22,20 @@ pub enum VceKind {
     RobustHc1,
     /// Cluster-robust sandwich (`CRV1`, clustered by panel ID or supplied cluster ID).
     Cluster,
+    /// Unscaled panel sandwich.
+    Hc0,
+    /// Panel information half-leverage correction.
+    Hc2,
+    /// Panel information full-leverage correction.
+    Hc3,
+    /// Cluster information half-leverage correction.
+    Crv2,
+    /// Cluster information full-leverage correction.
+    Crv3,
+    /// Bartlett HAC in ascending panel order, with specified maximum lag.
+    Hac(usize),
+    /// Rademacher wild cluster score bootstrap with specified draw count.
+    Bootstrap(usize),
 }
 
 /// Per-parameter inference summary row.
@@ -62,7 +76,7 @@ pub fn summarize_params(estimates: &[f64], vce: &[f64], names: Option<&[String]>
             f64::NAN
         };
         let pval = if z.is_finite() {
-            2.0 * (1.0 - norm_cdf(z.abs()))
+            2.0 * norm_cdf(-z.abs())
         } else {
             f64::NAN
         };
@@ -102,7 +116,7 @@ pub fn wald_zero_test(
     let mut sub_v = vec![0.0; m * m];
     let mut sub_b = vec![0.0; m];
     for (r, &ir) in indices.iter().enumerate() {
-        if ir >= p {
+        if ir >= p || indices.iter().any(|&i| i >= p) || vce.len() != p * p {
             return Err(XtlogitError::InvalidInput(format!(
                 "Wald index {ir} out of bounds for p={p}"
             )));
@@ -162,6 +176,9 @@ impl PanelBinaryData {
             return Err(XtlogitError::InvalidInput(
                 "n_obs and k_covs must both be >= 1".to_string(),
             ));
+        }
+        if n_obs.checked_mul(k_covs).is_none() {
+            return Err(XtlogitError::InvalidInput("design size overflow".into()));
         }
         if x.len() != n_obs * k_covs {
             return Err(XtlogitError::InvalidInput(format!(
@@ -228,6 +245,16 @@ impl PanelBinaryData {
             sorted_clusters[new_idx] = dense_c;
         }
         panel_offsets.push(n_obs);
+        for w in panel_offsets.windows(2) {
+            if sorted_clusters[w[0]..w[1]]
+                .iter()
+                .any(|&c| c != sorted_clusters[w[0]])
+            {
+                return Err(XtlogitError::InvalidInput(
+                    "panel crosses cluster boundaries".into(),
+                ));
+            }
+        }
         let n_panels = sorted_panels.len();
 
         let names = match col_names {
@@ -349,11 +376,12 @@ pub fn read_xtlogt01(path: &Path) -> Result<BinaryFixture> {
                 .to_string(),
         ));
     }
-    let expected_bytes = 64_usize
-        .checked_add(n_obs * k_covs * 8)
-        .and_then(|v| v.checked_add(n_obs * 8))
-        .and_then(|v| v.checked_add((n_panels + 1) * 8))
-        .and_then(|v| v.checked_add(n_obs * 4))
+    let expected_bytes = k_covs
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(12))
+        .and_then(|v| v.checked_mul(n_obs))
+        .and_then(|v| v.checked_add(n_panels.checked_mul(8)?))
+        .and_then(|v| v.checked_add(72))
         .ok_or_else(|| XtlogitError::Io("XTLOGT01 size overflow".to_string()))?;
     if raw.len() < expected_bytes {
         return Err(XtlogitError::Io(format!(

@@ -87,7 +87,7 @@ impl MultiWayBinaryData {
                 "n_obs >= 1, k_covs >= 1, and at least one FE dimension required".to_string(),
             ));
         }
-        if x.len() != n_obs * k_covs || y.len() != n_obs {
+        if Some(x.len()) != n_obs.checked_mul(k_covs) || y.len() != n_obs {
             return Err(XtlogitError::InvalidInput(
                 "x or y length mismatch in MultiWayBinaryData".to_string(),
             ));
@@ -275,11 +275,11 @@ fn project_out_fes(
     dense_fe: &[Vec<usize>],
     n_levels: &[usize],
     inner_tol: f64,
-) {
+) -> Result<()> {
     let n = vals.len();
     let m_dims = dense_fe.len();
     if m_dims == 0 || n == 0 {
-        return;
+        return Ok(());
     }
 
     // Precompute weighted group denominators for this weight vector
@@ -292,6 +292,7 @@ fn project_out_fes(
 
     let max_sweeps = if m_dims == 1 { 1 } else { 200 };
     let mut nums = Vec::new();
+    let mut last = 0.;
     for _ in 0..max_sweeps {
         let mut max_delta = 0.0_f64;
         // Forward + backward Kaczmarz order for symmetric convergence
@@ -315,10 +316,16 @@ fn project_out_fes(
                 max_delta = max_delta.max(shift.abs());
             }
         }
-        if max_delta <= inner_tol {
-            break;
+        if m_dims == 1 || max_delta <= inner_tol {
+            return Ok(());
         }
+        last = max_delta;
     }
+    Err(XtlogitError::ConvergenceFailed {
+        iterations: max_sweeps,
+        metric: last,
+        context: "weighted FE projections".into(),
+    })
 }
 
 struct MleFitState {
@@ -381,18 +388,30 @@ fn solve_hdfe_mle(
             z_tilde[r] = gi / h_safe;
         }
 
-        project_out_fes(&mut z_tilde, &w, &sub.dense_fe, &sub.n_levels, inner_tol);
+        project_out_fes(&mut z_tilde, &w, &sub.dense_fe, &sub.n_levels, inner_tol)?;
 
         for j in 0..k {
             for (r, cb) in col_buf.iter_mut().enumerate().take(n) {
                 *cb = sub.x[r * k + j];
             }
-            project_out_fes(&mut col_buf, &w, &sub.dense_fe, &sub.n_levels, inner_tol);
+            project_out_fes(&mut col_buf, &w, &sub.dense_fe, &sub.n_levels, inner_tol)?;
             for (r, &cb) in col_buf.iter().enumerate().take(n) {
                 x_tilde[r * k + j] = cb;
             }
         }
 
+        if iter == 0 {
+            let columns = (0..k)
+                .map(|j| x_tilde.iter().skip(j).step_by(k).copied().collect())
+                .collect();
+            let kept = crate::linalg::pivoted_rank(columns)?;
+            if kept.len() != k {
+                return Err(XtlogitError::SingularMatrix(format!(
+                    "absorbed design rank {} of {k}, independent columns {kept:?}",
+                    kept.len()
+                )));
+            }
+        }
         // Normal equations: (X_tilde' W X_tilde) d_beta = X_tilde' W z_tilde
         fisher.fill(0.0);
         let mut rhs = vec![0.0; k];
@@ -414,17 +433,7 @@ fn solve_hdfe_mle(
             }
         }
 
-        let d_beta = match solve_linear_system(&fisher, &rhs, k) {
-            Ok(db) => db,
-            Err(_) => {
-                let mut reg = fisher.clone();
-                for j in 0..k {
-                    reg[j * k + j] += 1e-6;
-                }
-                solve_linear_system(&reg, &rhs, k)?
-            }
-        };
-
+        let d_beta = solve_linear_system(&fisher, &rhs, k)?;
         // d_eta = X_tilde * d_beta + (z - z_tilde) = (gi/wi - z_tilde) + X_tilde * d_beta
         let mut d_eta = vec![0.0; n];
         for r in 0..n {
@@ -461,22 +470,30 @@ fn solve_hdfe_mle(
         }
 
         let step_norm = alpha * max_abs(&d_beta).max(max_abs(&d_eta) * 1e-2);
-        if max_abs(&rhs) <= tol || step_norm <= tol {
+        if step_norm <= tol || (max_abs(&rhs) <= tol && max_abs(&d_eta) <= tol.sqrt()) {
             converged = true;
             break;
         }
     }
 
-    // Final projection and Fisher matrix at converged eta
+    if !converged {
+        return Err(XtlogitError::ConvergenceFailed {
+            iterations: iters,
+            metric: ll,
+            context: "HDFE IRLS (log likelihood)".into(),
+        });
+    }
+    // Expected information for the analytical correction and model covariance.
     for r in 0..n {
-        let (_, _, _, hi) = link_eval(sub.y[r], eta[r], link);
-        w[r] = hi.max(1e-10);
+        let (_, _, _, h1) = link_eval(1., eta[r], link);
+        let (_, mu, _, h0) = link_eval(0., eta[r], link);
+        w[r] = (mu * h1 + (1. - mu) * h0).max(1e-10);
     }
     for j in 0..k {
         for (r, cb) in col_buf.iter_mut().enumerate().take(n) {
             *cb = sub.x[r * k + j];
         }
-        project_out_fes(&mut col_buf, &w, &sub.dense_fe, &sub.n_levels, inner_tol);
+        project_out_fes(&mut col_buf, &w, &sub.dense_fe, &sub.n_levels, inner_tol)?;
         for (r, &cb) in col_buf.iter().enumerate().take(n) {
             x_tilde[r * k + j] = cb;
         }
@@ -519,7 +536,7 @@ fn link_density_and_log_deriv(eta: f64, link: LinkFamily) -> (f64, f64) {
         }
         LinkFamily::Probit => (norm_pdf(eta), -eta),
         LinkFamily::CLogLog => {
-            let e = eta.clamp(-30.0, 3.5).exp();
+            let e = eta.min(700.).exp();
             let f = e * (-e).exp();
             (f, 1.0 - e)
         }
@@ -535,7 +552,7 @@ fn solve_fe_given_beta(
     eta_mle: &[f64],
     link: LinkFamily,
     inner_tol: f64,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
     let n = sub.n;
     let k = sub.k;
     let mut eta = vec![0.0; n];
@@ -548,14 +565,15 @@ fn solve_fe_given_beta(
     let mut w = vec![0.0; n];
     let mut z = vec![0.0; n];
 
-    for _ in 0..25 {
+    let mut last = 0.;
+    for _ in 0..50 {
         for r in 0..n {
             let (_, _, gi, hi) = link_eval(sub.y[r], eta[r], link);
             w[r] = hi.max(1e-10);
             z[r] = gi / w[r];
         }
         let mut z_proj = z.clone();
-        project_out_fes(&mut z_proj, &w, &sub.dense_fe, &sub.n_levels, inner_tol);
+        project_out_fes(&mut z_proj, &w, &sub.dense_fe, &sub.n_levels, inner_tol)?;
         let mut max_step = 0.0_f64;
         for r in 0..n {
             let d_alpha = z[r] - z_proj[r];
@@ -563,10 +581,15 @@ fn solve_fe_given_beta(
             max_step = max_step.max(d_alpha.abs());
         }
         if max_step <= 1e-10 {
-            break;
+            return Ok(eta);
         }
+        last = max_step;
     }
-    eta
+    Err(XtlogitError::ConvergenceFailed {
+        iterations: 50,
+        metric: last,
+        context: "FE refit for partial effects".into(),
+    })
 }
 
 /// Compute Average Partial Effects `APE_j = (1/N) * sum_r beta_j * f(eta_r)`.
@@ -582,7 +605,12 @@ fn compute_ape(beta: &[f64], eta: &[f64], link: LinkFamily) -> Vec<f64> {
 
 /// Fit Fernández-Val & Weidner (2016) bias-corrected multi-way HDFE binary panel model.
 pub fn fit_hdfe_panel(data: &MultiWayBinaryData, cfg: &HdfeConfig) -> Result<HdfeResult> {
-    if cfg.max_iter == 0 || !cfg.tol.is_finite() || cfg.tol <= 0.0 {
+    if !cfg.inner_tol.is_finite()
+        || cfg.inner_tol <= 0.
+        || cfg.max_iter == 0
+        || !cfg.tol.is_finite()
+        || cfg.tol <= 0.0
+    {
         return Err(XtlogitError::InvalidInput(
             "max_iter >= 1 and tol > 0 required".to_string(),
         ));
@@ -643,9 +671,9 @@ pub fn fit_hdfe_panel(data: &MultiWayBinaryData, cfg: &HdfeConfig) -> Result<Hdf
                 for r in 0..n {
                     group_rows[sub.dense_fe[0][r]].push(r);
                 }
-                let l_max = cfg.bandwidth_l;
+                let l_max = cfg.bandwidth_l.min(n);
                 for (g, rows) in group_rows.iter().enumerate() {
-                    for lag in 1..=l_max {
+                    for lag in 1..=l_max.min(rows.len().saturating_sub(1)) {
                         let kern = 1.0 - (lag as f64) / ((l_max + 1) as f64);
                         for idx in lag..rows.len() {
                             let r_curr = rows[idx];
@@ -759,7 +787,7 @@ pub fn fit_hdfe_panel(data: &MultiWayBinaryData, cfg: &HdfeConfig) -> Result<Hdf
             &fit.eta,
             cfg.link,
             cfg.inner_tol,
-        )
+        )?
     };
     let ape = compute_ape(&primary_beta, &eta_primary, cfg.link);
     let params = summarize_params(&primary_beta, &inv_fisher, Some(&data.col_names));

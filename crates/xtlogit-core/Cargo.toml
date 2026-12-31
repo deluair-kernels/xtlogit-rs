@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "Pure-Rust zero-dependency panel binary choice econometrics: Chamberlain clogit/fe, adaptive Gauss-Hermite RE xtlogit/xtprobit/xtcloglog, Mundlak-Chamberlain CRE, Liang-Zeger GEE, and Fernandez-Val & Weidner bias-corrected HDFE"
 
 [dependencies]

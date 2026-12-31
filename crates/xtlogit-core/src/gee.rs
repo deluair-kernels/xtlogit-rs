@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{Result, XtlogitError};
 use crate::linalg::{
-    chi2_sf, dot, invert_matrix, link_mu_dmu, max_abs, sandwich, solve_linear_system, LinkFamily,
+    dot, invert_matrix, link_mu_dmu, max_abs, sandwich, solve_linear_system, LinkFamily,
 };
 use crate::panel::{summarize_params, wald_zero_test, CoefRow, PanelBinaryData};
 use crate::re_quad::fit_pooled_glm;
@@ -78,7 +78,7 @@ pub struct GeeResult {
     pub vce_robust: Vec<f64>,
     /// Estimated working correlation parameter `alpha` (for `Exchangeable` / `Ar1`; `0.0` for `Independent`).
     pub alpha: f64,
-    /// Estimated working correlation matrix (`T_max x T_max`, empty for `Independent`).
+    /// Correlation on the longest panel, all slots for unstructured, empty for independence.
     pub working_corr_matrix: Vec<f64>,
     /// Estimated scale/dispersion parameter `phi`.
     pub scale_phi: f64,
@@ -154,7 +154,7 @@ fn panel_corr_inv(
             for r in 0..t {
                 r_mat[r * t + r] = 1.0;
                 for c in (r + 1)..t {
-                    let gap = panel_times[c].abs_diff(panel_times[r]) as i32;
+                    let gap = panel_times[c].abs_diff(panel_times[r]).min(i32::MAX as u64) as i32;
                     let v = a.powi(gap);
                     r_mat[r * t + c] = v;
                     r_mat[c * t + r] = v;
@@ -193,12 +193,29 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
 
     // Map unique sorted time_ids to 0..T_max for Unstructured correlation
     let mut time_slot_map = BTreeMap::new();
-    for &t_val in &data.time_ids {
-        let next_idx = time_slot_map.len();
-        time_slot_map.entry(t_val).or_insert(next_idx);
+    let mut obs_time_slots = vec![0; data.n_obs];
+    if matches!(
+        cfg.corr,
+        WorkingCorrelation::Unstructured | WorkingCorrelation::Ar1
+    ) {
+        for g in 0..data.n_panels {
+            if data.time_ids[data.panel_range(g)]
+                .windows(2)
+                .any(|w| w[0] >= w[1])
+            {
+                return Err(XtlogitError::InvalidInput(
+                    "time-dependent GEE needs unique ordered times".into(),
+                ));
+            }
+        }
     }
-    let t_max = time_slot_map.len().max(1);
-    let obs_time_slots: Vec<usize> = data.time_ids.iter().map(|t| time_slot_map[t]).collect();
+    if cfg.corr == WorkingCorrelation::Unstructured {
+        for (slot, &t) in obs_time_slots.iter_mut().zip(&data.time_ids) {
+            let next = time_slot_map.len();
+            *slot = *time_slot_map.entry(t).or_insert(next);
+        }
+    }
+    let t_max = time_slot_map.len();
     if cfg.corr == WorkingCorrelation::Unstructured && t_max > 64 {
         return Err(XtlogitError::InvalidInput(format!(
             "Unstructured GEE correlation supports <= 64 distinct time periods (found {t_max})"
@@ -215,8 +232,7 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
     let mut converged = false;
     let mut iters = 0_usize;
 
-    let mut bread = vec![0.0; k * k];
-    let mut meat = vec![0.0; k * k];
+    let mut cluster_scores = vec![vec![0.; k]; data.n_clusters()];
 
     for iter in 0..cfg.max_iter {
         iters = iter + 1;
@@ -329,7 +345,6 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
         // Accumulate GEE Fisher matrix H = sum_i D_i' V_i^{-1} D_i and score U = sum_i D_i' V_i^{-1} (y_i - mu_i)
         let mut h_mat = vec![0.0; k * k];
         let mut u_vec = vec![0.0; k];
-        meat.fill(0.0);
 
         for g in 0..data.n_panels {
             let range = data.panel_range(g);
@@ -382,7 +397,6 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
             }
             for r in 0..k {
                 for c in 0..k {
-                    meat[r * k + c] += u_i[r] * u_i[c];
                     let mut h_rc = 0.0;
                     for a in 0..t_len {
                         h_rc += s_mat[a * k + r] * rs[a * k + c];
@@ -397,7 +411,6 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
         for j in 0..k {
             beta[j] += step[j];
         }
-        bread = invert_matrix(&h_mat, k)?;
 
         if step_norm <= cfg.tol || max_abs(&u_vec) <= cfg.tol * 1e-2 {
             converged = true;
@@ -407,7 +420,7 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
 
     // Recompute final bread/meat at converged beta so VCE matches final point estimate
     let mut h_final = vec![0.0; k * k];
-    meat.fill(0.0);
+    let mut meat = vec![0.0; k * k];
     let mut quasi_ll = 0.0_f64;
 
     for g in 0..data.n_panels {
@@ -457,9 +470,14 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
                 u_i[j] += s_mat[a * k + j] * re[a];
             }
         }
+        for (v, u) in cluster_scores[data.cluster_ids[range.start]]
+            .iter_mut()
+            .zip(u_i)
+        {
+            *v += u
+        }
         for r in 0..k {
             for c in 0..k {
-                meat[r * k + c] += u_i[r] * u_i[c];
                 let mut h_rc = 0.0;
                 for a in 0..t_len {
                     h_rc += s_mat[a * k + r] * rs[a * k + c];
@@ -468,7 +486,14 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
             }
         }
     }
-    let _ = bread;
+
+    for s in cluster_scores {
+        for r in 0..k {
+            for c in 0..k {
+                meat[r * k + c] += s[r] * s[c]
+            }
+        }
+    }
     let vce_model_based = invert_matrix(&h_final, k)?;
     let vce_robust = sandwich(&vce_model_based, &meat, k);
     let vce_matrix = if cfg.robust_vce {
@@ -501,6 +526,13 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
     let qic = -2.0 * quasi_ll + 2.0 * trace_ov;
     let qic_u = -2.0 * quasi_ll + 2.0 * (k as f64);
 
+    // Report the fitted structure on the longest observed panel.
+    let longest = (0..data.n_panels)
+        .map(|g| data.panel_range(g))
+        .max_by_key(|r| r.len())
+        .unwrap_or_default();
+    let times = &data.time_ids[longest];
+    let t_max = times.len();
     let working_corr_matrix = match cfg.corr {
         WorkingCorrelation::Independent => Vec::new(),
         WorkingCorrelation::Exchangeable => {
@@ -515,7 +547,7 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
             for i in 0..t_max {
                 m[i * t_max + i] = 1.0;
                 for j in (i + 1)..t_max {
-                    let v = alpha.powi((j - i) as i32);
+                    let v = alpha.powi(times[j].abs_diff(times[i]).min(i32::MAX as u64) as i32);
                     m[i * t_max + j] = v;
                     m[j * t_max + i] = v;
                 }
@@ -533,7 +565,6 @@ pub fn fit_gee_panel(data: &PanelBinaryData, cfg: &GeeConfig) -> Result<GeeResul
         (0..k).collect()
     };
     let (wald_chi2, wald_df, wald_pvalue) = wald_zero_test(&beta, &vce_matrix, &wald_indices)?;
-    let _ = chi2_sf;
 
     Ok(GeeResult {
         link: cfg.link,

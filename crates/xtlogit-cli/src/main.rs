@@ -4,7 +4,7 @@
 #![warn(missing_docs)]
 
 use std::env;
-use std::fs;
+mod input;
 use std::process;
 use std::time::Instant;
 
@@ -18,7 +18,7 @@ fn print_usage() {
     eprintln!(
         "Usage:
   xtlogit bench-bin <fixture.bin>
-  xtlogit fit --input <data.csv> --model <fe|re|cre|pa|hdfe> [options]
+  xtlogit fit --input <data.csv|data.json> --model <fe|re|cre|pa|hdfe> [options]
 
 CSV format:
   Header row required. Columns: y,panel_id,time_id,x0[,x1,...]
@@ -26,9 +26,10 @@ CSV format:
   with outcome column `y` and remaining numeric columns as covariates (or --y-col / --x-cols).
 
 Options:
+  --y-col NAME --panel-col NAME --time-col NAME --x-cols a,b [--intercept]
   --link <logit|probit|cloglog>         (default: logit)
-  --vce <oim|opg|hc1|cluster>           (default: oim; pa defaults to robust sandwich)
-  --nquad <int>                         (default: 12)
+  --vce <oim|opg|hc0..hc3|cluster|crv1..crv3|hac:L|bootstrap:B>           (default: oim; pa defaults to robust sandwich)
+  --nquad <int>                         (default: 24)
   --adaptive <true|false>               (default: true)
   --cre-mode <mundlak|chamberlain>      (default: mundlak)
   --corr <indep|exch|ar1|unstr>         (default: exch)
@@ -42,20 +43,7 @@ Options:
 }
 
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    serde_json::Value::String(s.into()).to_string()
 }
 
 fn fmt_f64(v: f64) -> String {
@@ -143,19 +131,19 @@ fn run_bench_bin(path_str: &str) -> Result<(), String> {
             let res = fit_clogit(&fixture.data, &cfg).map_err(|e| e.to_string())?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             println!("MODE=1");
-            println!("LL={:.12}", res.log_likelihood);
-            println!("LL_NULL={:.12}", res.log_likelihood_null);
-            println!("PSEUDO_R2={:.12}", res.pseudo_r2);
-            println!("LR_CHI2={:.12}", res.lr_chi2);
+            println!("LL={:.17}", res.log_likelihood);
+            println!("LL_NULL={:.17}", res.log_likelihood_null);
+            println!("PSEUDO_R2={:.17}", res.pseudo_r2);
+            println!("LR_CHI2={:.17}", res.lr_chi2);
             println!("N_USED={}", res.n_obs_used);
             println!("G_USED={}", res.n_panels_used);
             println!("ITERS={}", res.iterations);
             println!("CONVERGED={}", usize::from(res.converged));
             for (j, &b) in res.beta.iter().enumerate() {
-                println!("BETA_{j}={b:.12}");
+                println!("BETA_{j}={b:.17}");
             }
             for (j, row) in res.params.iter().enumerate() {
-                println!("SE_{j}={:.12}", row.std_error);
+                println!("SE_{j}={:.17}", row.std_error);
             }
             println!("ELAPSED_MS={elapsed_ms:.6}");
         }
@@ -166,50 +154,6 @@ fn run_bench_bin(path_str: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-struct CsvTable {
-    headers: Vec<String>,
-    rows: Vec<Vec<f64>>,
-}
-
-fn parse_csv(path: &str) -> Result<CsvTable, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    let mut lines = raw.lines().filter(|ln| !ln.trim().is_empty());
-    let header_line = lines.next().ok_or_else(|| "empty CSV file".to_string())?;
-    let headers: Vec<String> = header_line
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .collect();
-    if headers.len() < 3 {
-        return Err("CSV must have at least 3 columns".to_string());
-    }
-    let mut rows = Vec::new();
-    for (idx, line) in lines.enumerate() {
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if parts.len() != headers.len() {
-            return Err(format!(
-                "CSV row {} has {} columns, expected {}",
-                idx + 2,
-                parts.len(),
-                headers.len()
-            ));
-        }
-        let mut vals = Vec::with_capacity(parts.len());
-        for (c_idx, p) in parts.iter().enumerate() {
-            let v: f64 = p.parse().map_err(|_| {
-                format!(
-                    "non-numeric value {:?} at row {}, col {}",
-                    p,
-                    idx + 2,
-                    headers[c_idx]
-                )
-            })?;
-            vals.push(v);
-        }
-        rows.push(vals);
-    }
-    Ok(CsvTable { headers, rows })
 }
 
 fn find_col(headers: &[String], target: &str) -> Option<usize> {
@@ -229,7 +173,7 @@ fn run_fit(args: &[String]) -> Result<(), String> {
     let mut model = String::new();
     let mut link = LinkFamily::Logit;
     let mut vce_opt: Option<VceKind> = None;
-    let mut n_quad = 12_usize;
+    let mut n_quad = 24_usize;
     let mut adaptive = true;
     let mut cre_mode = CreMode::MundlakMeans;
     let mut corr = WorkingCorrelation::Exchangeable;
@@ -240,6 +184,8 @@ fn run_fit(args: &[String]) -> Result<(), String> {
     let mut max_iter = 100_usize;
     let mut tol = 1e-9_f64;
 
+    let (mut outcome, mut panel, mut time, mut xs, mut intercept) =
+        ("y", "panel_id", "time_id", None, false);
     let mut i = 0_usize;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -249,6 +195,26 @@ fn run_fit(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag {
+            "--y-col" => {
+                outcome = next_val(i)?;
+                i += 2;
+            }
+            "--panel-col" => {
+                panel = next_val(i)?;
+                i += 2;
+            }
+            "--time-col" => {
+                time = next_val(i)?;
+                i += 2;
+            }
+            "--x-cols" => {
+                xs = Some(next_val(i)?);
+                i += 2;
+            }
+            "--intercept" => {
+                intercept = true;
+                i += 1;
+            }
             "--input" => {
                 input_path = Some(next_val(i)?.to_string());
                 i += 2;
@@ -271,7 +237,18 @@ fn run_fit(args: &[String]) -> Result<(), String> {
                     "oim" | "model" => VceKind::Oim,
                     "opg" => VceKind::Opg,
                     "hc1" | "robust" => VceKind::RobustHc1,
-                    "cluster" => VceKind::Cluster,
+                    "cluster" | "crv1" => VceKind::Cluster,
+                    "hc0" => VceKind::Hc0,
+                    "hc2" => VceKind::Hc2,
+                    "hc3" => VceKind::Hc3,
+                    "crv2" => VceKind::Crv2,
+                    "crv3" => VceKind::Crv3,
+                    v if v.starts_with("hac:") => {
+                        VceKind::Hac(v[4..].parse().map_err(|_| "invalid HAC lag")?)
+                    }
+                    v if v.starts_with("bootstrap:") => {
+                        VceKind::Bootstrap(v[10..].parse().map_err(|_| "invalid bootstrap draws")?)
+                    }
                     other => return Err(format!("unknown --vce {other}")),
                 });
                 i += 2;
@@ -345,27 +322,33 @@ fn run_fit(args: &[String]) -> Result<(), String> {
     }
 
     let path = input_path.ok_or_else(|| "--input is required".to_string())?;
-    let csv = parse_csv(&path)?;
-    let n_obs = csv.rows.len();
-    let y_idx = find_col(&csv.headers, "y").ok_or_else(|| "CSV missing `y` column".to_string())?;
-
+    let fe_names = fe_cols_arg
+        .as_deref()
+        .map(|s| s.split(',').map(str::trim).collect::<Vec<_>>())
+        .unwrap_or_else(|| vec![panel, time]);
+    let mut keys = vec![outcome];
     if model == "hdfe" {
-        let fe_names: Vec<String> = match fe_cols_arg {
-            Some(s) => s.split(',').map(|x| x.trim().to_string()).collect(),
-            None => {
-                let p_col = find_col(&csv.headers, "panel_id")
-                    .ok_or_else(|| "hdfe requires --fe-cols or panel_id,time_id".to_string())?;
-                let t_col = find_col(&csv.headers, "time_id")
-                    .ok_or_else(|| "hdfe requires --fe-cols or panel_id,time_id".to_string())?;
-                vec![csv.headers[p_col].clone(), csv.headers[t_col].clone()]
-            }
-        };
-        let mut fe_col_indices = Vec::with_capacity(fe_names.len());
-        for name in &fe_names {
-            let idx = find_col(&csv.headers, name)
-                .ok_or_else(|| format!("FE column {name:?} not found in CSV"))?;
-            fe_col_indices.push(idx);
-        }
+        keys.extend(&fe_names)
+    } else {
+        keys.extend([panel, time])
+    }
+    if matches!(model.as_str(), "fe" | "clogit") && link != LinkFamily::Logit {
+        return Err("conditional FE requires logit".into());
+    }
+    if model == "hdfe" && vce_opt.is_some_and(|v| v != VceKind::Oim) {
+        return Err("HDFE supports model covariance only".into());
+    }
+    if matches!(model.as_str(), "pa" | "gee")
+        && vce_opt
+            .is_some_and(|v| !matches!(v, VceKind::Oim | VceKind::Cluster | VceKind::RobustHc1))
+    {
+        return Err("PA supports oim or cluster".into());
+    }
+    let csv = input::read(&path, &keys, xs, intercept, model != "hdfe")?;
+    let n_obs = csv.rows.len();
+    let y_idx = 0;
+    if model == "hdfe" {
+        let fe_col_indices: Vec<_> = (1..keys.len()).collect();
         let x_indices: Vec<usize> = (0..csv.headers.len())
             .filter(|c| *c != y_idx && !fe_col_indices.contains(c))
             .collect();
@@ -379,7 +362,7 @@ fn run_fit(args: &[String]) -> Result<(), String> {
                 x.push(row[c]);
             }
             for (m, &fc) in fe_col_indices.iter().enumerate() {
-                fe_ids[m].push(row[fc].round() as u64);
+                fe_ids[m].push(input::id(row[fc])?);
             }
         }
         let data = MultiWayBinaryData::new(&x, &y, fe_ids, n_obs, x_indices.len(), Some(x_names))
@@ -420,10 +403,7 @@ fn run_fit(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let p_idx = find_col(&csv.headers, "panel_id")
-        .ok_or_else(|| "CSV missing `panel_id` column".to_string())?;
-    let t_idx = find_col(&csv.headers, "time_id")
-        .ok_or_else(|| "CSV missing `time_id` column".to_string())?;
+    let (p_idx, t_idx) = (1, 2);
     let c_idx = find_col(&csv.headers, "cluster_id");
     let x_indices: Vec<usize> = (0..csv.headers.len())
         .filter(|c| *c != y_idx && *c != p_idx && *c != t_idx && Some(*c) != c_idx)
@@ -441,10 +421,10 @@ fn run_fit(args: &[String]) -> Result<(), String> {
 
     for row in &csv.rows {
         y.push(row[y_idx]);
-        pids.push(row[p_idx].round() as u64);
-        tids.push(row[t_idx].round() as u64);
+        pids.push(input::id(row[p_idx])?);
+        tids.push(input::id(row[t_idx])?);
         if let (Some(ci), Some(ref mut cv)) = (c_idx, &mut cids) {
-            cv.push(row[ci].round() as u64);
+            cv.push(input::id(row[ci])?);
         }
         for &c in &x_indices {
             x.push(row[c]);
@@ -473,7 +453,8 @@ fn run_fit(args: &[String]) -> Result<(), String> {
             };
             let res = fit_clogit(&data, &cfg).map_err(|e| e.to_string())?;
             println!(
-                "{{\"model\": \"fe\", \"beta\": {}, \"odds_ratios\": {}, \"log_likelihood\": {}, \"log_likelihood_null\": {}, \"pseudo_r2\": {}, \"lr_chi2\": {}, \"lr_pvalue\": {}, \"wald_chi2\": {}, \"wald_pvalue\": {}, \"n_obs_used\": {}, \"n_panels_used\": {}, \"n_panels_dropped_zero\": {}, \"n_panels_dropped_one\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}}}",
+                "{{\"model\": \"fe\", \"kept\": {}, \"omitted\": {}, \"vce_matrix\": {}, \"beta\": {}, \"odds_ratios\": {}, \"log_likelihood\": {}, \"log_likelihood_null\": {}, \"pseudo_r2\": {}, \"lr_chi2\": {}, \"lr_pvalue\": {}, \"wald_chi2\": {}, \"wald_pvalue\": {}, \"n_obs_used\": {}, \"n_panels_used\": {}, \"n_panels_dropped_zero\": {}, \"n_panels_dropped_one\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}}}",
+                fmt_usize_vec(&res.kept_col_indices),fmt_usize_vec(&res.dropped_col_indices),fmt_f64_vec(&res.vce_matrix),
                 fmt_f64_vec(&res.beta),
                 fmt_f64_vec(&res.odds_ratios),
                 fmt_f64(res.log_likelihood),
@@ -501,9 +482,11 @@ fn run_fit(args: &[String]) -> Result<(), String> {
                 max_iter,
                 tol,
             };
+            let start = Instant::now();
             let res = fit_re_panel(&data, &cfg).map_err(|e| e.to_string())?;
             println!(
-                "{{\"model\": \"re\", \"beta\": {}, \"sigma_u\": {}, \"lnsig2u\": {}, \"rho\": {}, \"sigma_u_se\": {}, \"rho_se\": {}, \"log_likelihood\": {}, \"log_likelihood_pooled\": {}, \"lr_rho_chi2\": {}, \"lr_rho_pvalue\": {}, \"wald_chi2\": {}, \"wald_df\": {}, \"wald_pvalue\": {}, \"n_obs\": {}, \"n_panels\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}}}",
+                "{{\"model\": \"re\", \"fit_ms\": {}, \"nquad\": {}, \"score_norm\": {}, \"beta\": {}, \"sigma_u\": {}, \"lnsig2u\": {}, \"rho\": {}, \"sigma_u_se\": {}, \"rho_se\": {}, \"log_likelihood\": {}, \"log_likelihood_pooled\": {}, \"lr_rho_chi2\": {}, \"lr_rho_pvalue\": {}, \"wald_chi2\": {}, \"wald_df\": {}, \"wald_pvalue\": {}, \"n_obs\": {}, \"n_panels\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}}}",
+                fmt_f64(start.elapsed().as_secs_f64()*1000.),n_quad,fmt_f64(res.score_norm),
                 fmt_f64_vec(&res.beta),
                 fmt_f64(res.sigma_u),
                 fmt_f64(res.lnsig2u),
@@ -536,9 +519,11 @@ fn run_fit(args: &[String]) -> Result<(), String> {
                     tol,
                 },
             };
+            let start = Instant::now();
             let res = fit_cre_panel(&data, &cfg).map_err(|e| e.to_string())?;
             println!(
-                "{{\"model\": \"cre\", \"beta_within\": {}, \"gamma_contextual\": {}, \"beta_between\": {}, \"sigma_u\": {}, \"rho\": {}, \"log_likelihood\": {}, \"mundlak_wald_chi2\": {}, \"mundlak_wald_df\": {}, \"mundlak_wald_pvalue\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}}}",
+                "{{\"model\": \"cre\", \"fit_ms\": {}, \"nquad\": {}, \"score_norm\": {}, \"beta_within\": {}, \"gamma_contextual\": {}, \"beta_between\": {}, \"sigma_u\": {}, \"rho\": {}, \"log_likelihood\": {}, \"mundlak_wald_chi2\": {}, \"mundlak_wald_df\": {}, \"mundlak_wald_pvalue\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}}}",
+                fmt_f64(start.elapsed().as_secs_f64()*1000.),n_quad,fmt_f64(res.re_result.score_norm),
                 fmt_f64_vec(&res.beta_within),
                 fmt_f64_vec(&res.gamma_contextual),
                 fmt_f64_vec(&res.beta_between),
@@ -563,9 +548,11 @@ fn run_fit(args: &[String]) -> Result<(), String> {
                 max_iter,
                 tol,
             };
+            let start = Instant::now();
             let res = fit_gee_panel(&data, &cfg).map_err(|e| e.to_string())?;
             println!(
-                "{{\"model\": \"pa\", \"beta\": {}, \"alpha\": {}, \"scale_phi\": {}, \"quasi_likelihood\": {}, \"qic\": {}, \"qic_u\": {}, \"wald_chi2\": {}, \"wald_df\": {}, \"wald_pvalue\": {}, \"n_obs\": {}, \"n_panels\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}, \"vce_matrix\": {}, \"vce_model_based\": {}}}",
+                "{{\"model\": \"pa\", \"fit_ms\": {}, \"beta\": {}, \"alpha\": {}, \"scale_phi\": {}, \"quasi_likelihood\": {}, \"qic\": {}, \"qic_u\": {}, \"wald_chi2\": {}, \"wald_df\": {}, \"wald_pvalue\": {}, \"n_obs\": {}, \"n_panels\": {}, \"iterations\": {}, \"converged\": {}, \"params\": {}, \"vce_matrix\": {}, \"vce_model_based\": {}}}",
+                fmt_f64(start.elapsed().as_secs_f64()*1000.),
                 fmt_f64_vec(&res.beta),
                 fmt_f64(res.alpha),
                 fmt_f64(res.scale_phi),

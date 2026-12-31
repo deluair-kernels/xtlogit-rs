@@ -36,7 +36,7 @@ impl Default for CreConfig {
             mode: CreMode::MundlakMeans,
             re: ReConfig {
                 link: LinkFamily::Logit,
-                n_quad: 12,
+                n_quad: 24,
                 adaptive: true,
                 vce: VceKind::Oim,
                 max_iter: 200,

@@ -102,7 +102,7 @@ pub fn erfc_approx(x: f64) -> f64 {
         }
         return (-x * x).exp() * (num / den);
     }
-    // x > 4.0: erfc(x) = exp(-x^2) / x * [1/sqrt(pi) + (1/x^2) * R(1/x^2)/S(1/x^2)]
+    // x > 4.0: erfc(x) = exp(-x^2) / x * [1/sqrt(pi) - (1/x^2) * R(1/x^2)/S(1/x^2)]
     const P: [f64; 6] = [
         3.053_266_349_612_323_6e-1,
         3.603_448_999_498_044_5e-1,
@@ -126,7 +126,7 @@ pub fn erfc_approx(x: f64) -> f64 {
         den = den * z + Q[i];
     }
     let inv_sqrt_pi = 0.5 * FRAC_2_SQRT_PI;
-    ((-x * x).exp() / x) * (inv_sqrt_pi + z * (num / den))
+    ((-x * x).exp() / x) * (inv_sqrt_pi - z * (num / den))
 }
 
 /// Standard normal CDF `Phi(z)` accurate to ~1e-15.
@@ -142,15 +142,16 @@ pub fn norm_cdf(z: f64) -> f64 {
 /// Accurate `log(Phi(z))` immune to underflow in the far left tail (`z < -30`).
 #[inline]
 pub fn log_norm_cdf(z: f64) -> f64 {
-    if z > -5.0 {
-        norm_cdf(z).max(1e-300).ln()
-    } else {
-        // Asymptotic expansion: log(phi(z)/(-z)) + log(1 - 1/z^2 + 3/z^4 - 15/z^6)
-        let inv_z2 = 1.0 / (z * z);
-        let corr = 1.0 - inv_z2 * (1.0 - inv_z2 * (3.0 - 15.0 * inv_z2));
-        let log_phi = -0.5 * z * z - 0.5 * (2.0 * PI).ln();
-        log_phi - (-z).ln() + corr.max(1e-12).ln()
+    if z >= 0. {
+        return (-norm_cdf(-z)).ln_1p();
     }
+    if z >= -30. {
+        return norm_cdf(z).ln();
+    }
+    let inv = 1. / (z * z);
+    let corr =
+        inv * (-1. + inv * (3. + inv * (-15. + inv * (105. + inv * (-945. + inv * 10395.)))));
+    -0.5 * z * z - 0.5 * (2. * PI).ln() - (-z).ln() + corr.ln_1p()
 }
 
 /// Inverse standard normal CDF `Phi^{-1}(p)` using Acklam's rational approximation
@@ -267,33 +268,22 @@ pub fn link_eval(y: f64, eta: f64, link: LinkFamily) -> (f64, f64, f64, f64) {
             (ll, mu, g, h)
         }
         LinkFamily::Probit => {
-            let eta_c = eta.clamp(-35.0, 35.0);
-            let mu = norm_cdf(eta_c).clamp(1e-15, 1.0 - 1e-15);
-            let phi = norm_pdf(eta_c);
-            let lp1 = log_norm_cdf(eta_c);
-            let lp0 = log_norm_cdf(-eta_c);
-            let ll = y * lp1 + (1.0 - y) * lp0;
-            // Exact score and observed negative Hessian for probit:
-            // r1 = phi / Phi(eta), r0 = phi / Phi(-eta)
-            let r1 = if eta_c > -8.0 {
-                phi / norm_cdf(eta_c).max(1e-300)
+            let sign = if y == 1. { 1. } else { -1. };
+            let z = sign * eta;
+            let ll = log_norm_cdf(z);
+            let (r, h) = if z >= -30. {
+                let r = norm_pdf(z) / norm_cdf(z);
+                (r, r * (r + z))
             } else {
-                // Asymptotic Mills ratio inverse: -eta + 1/(-eta) - 2/(-eta)^3
-                let z = -eta_c;
-                z + 1.0 / z - 2.0 / (z * z * z)
+                let t = -1. / z;
+                let u = t * t;
+                let tail = t * (1. + u * (-2. + u * (10. + u * (-74. + u * (706. - 8162. * u)))));
+                (tail - z, (tail - z) * tail)
             };
-            let r0 = if eta_c < 8.0 {
-                phi / norm_cdf(-eta_c).max(1e-300)
-            } else {
-                let z = eta_c;
-                z + 1.0 / z - 2.0 / (z * z * z)
-            };
-            let g = y * r1 - (1.0 - y) * r0;
-            let h = y * r1 * (r1 + eta_c) + (1.0 - y) * r0 * (r0 - eta_c);
-            (ll, mu, g, h.max(1e-15))
+            (ll, norm_cdf(eta), sign * r, h.max(1e-15))
         }
         LinkFamily::CLogLog => {
-            let eta_c = eta.clamp(-30.0, 3.5);
+            let eta_c = eta.min(700.);
             let exp_eta = eta_c.exp();
             let q = (-exp_eta).exp(); // 1 - mu = exp(-exp(eta))
             let mu = (1.0 - q).clamp(1e-15, 1.0 - 1e-15);
@@ -353,7 +343,7 @@ pub fn link_mu_dmu(eta: f64, link: LinkFamily) -> (f64, f64) {
             (mu, dmu)
         }
         LinkFamily::CLogLog => {
-            let eta_c = eta.clamp(-30.0, 3.5);
+            let eta_c = eta.min(700.);
             let exp_eta = eta_c.exp();
             let q = (-exp_eta).exp();
             let mu = (1.0 - q).clamp(1e-12, 1.0 - 1e-12);
@@ -364,7 +354,7 @@ pub fn link_mu_dmu(eta: f64, link: LinkFamily) -> (f64, f64) {
 }
 
 /// Compute `(nodes, normalized_weights)` for `n`-point Gauss-Hermite quadrature
-/// integrating `E[f(Z)] = \int (1/sqrt(2*pi)) exp(-z^2/2) f(z) dz` (WAIT: let's define both!).
+/// integrating `E[f(Z)] = \int (1/sqrt(2*pi)) exp(-z^2/2) f(z) dz`.
 ///
 /// Specifically, returns `(nodes_x, weights_w)` for the standard physicist's integral:
 /// `\int_{-\infty}^{\infty} e^{-x^2} g(x) dx \approx \sum_{q=1}^n w_q g(x_q)`
@@ -699,4 +689,55 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 pub fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
+}
+
+/// Column-pivoted modified Gram-Schmidt QR with reorthogonalization.
+/// Returns independent columns in input order, using a relative rank threshold.
+pub fn pivoted_rank(mut columns: Vec<Vec<f64>>) -> Result<Vec<usize>> {
+    let n = columns.first().map_or(0, Vec::len);
+    let k = columns.len();
+    if columns.iter().any(|col| col.len() != n) {
+        return Err(XtlogitError::InvalidInput("unequal column lengths".into()));
+    }
+    let mut order: Vec<_> = (0..k).collect();
+    let mut norms: Vec<_> = columns.iter().map(|c| dot(c, c)).collect();
+    if norms.iter().any(|v| !v.is_finite()) {
+        return Err(XtlogitError::NonFiniteData(
+            "QR norm overflow, rescale X".into(),
+        ));
+    }
+    let cutoff =
+        norms.iter().copied().fold(0., f64::max) * (f64::EPSILON * n.max(k) as f64).powi(2);
+    for j in 0..k {
+        let mut p = j;
+        for c in j + 1..k {
+            if norms[c] > norms[p] {
+                p = c
+            }
+        }
+        if norms[p] <= cutoff {
+            order.truncate(j);
+            break;
+        }
+        columns.swap(p, j);
+        order.swap(p, j);
+        norms.swap(p, j);
+        let (basis, rest) = columns.split_at_mut(j + 1);
+        let q = &mut basis[j];
+        let scale = norms[j].sqrt().recip();
+        for x in q.iter_mut() {
+            *x *= scale
+        }
+        for (c, norm) in rest.iter_mut().zip(&mut norms[j + 1..]) {
+            for _ in 0..2 {
+                let proj = dot(q, c);
+                for (v, &u) in c.iter_mut().zip(q.iter()) {
+                    *v -= proj * u
+                }
+            }
+            *norm = dot(c, c);
+        }
+    }
+    order.sort_unstable();
+    Ok(order)
 }
