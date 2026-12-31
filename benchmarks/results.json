@@ -1,0 +1,112 @@
+{
+  "repo": "xtlogit-rs",
+  "crate": "xtlogit",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:30:18Z",
+  "primary_host": "m5",
+  "dataset": {
+    "name": "xtlogit_scale_20k",
+    "model": "xtlogit_re_agq",
+    "n_obs": 20000,
+    "n_features": 6,
+    "n_panels": 2000,
+    "t_len": 10,
+    "n_quad": 12,
+    "max_iter": 100,
+    "tol": 1e-09
+  },
+  "engines": {
+    "rust_m5": {
+      "version": "0.1.0",
+      "threads": 1,
+      "median_ms": 395.6,
+      "scale_ms_median": 395.6,
+      "peak_rss_mib": 4.516
+    },
+    "silicon_m5": {
+      "target": "arm64-apple-darwin-neon",
+      "threads": 1,
+      "median_ms": 525.318,
+      "scale_ms_median": 525.318,
+      "peak_rss_mib": 2.672
+    },
+    "c_m5": {
+      "compiler": "clang -O3 -mcpu=native -lm",
+      "threads": 1,
+      "median_ms": 824.226,
+      "scale_ms_median": 824.226,
+      "peak_rss_mib": 4.031
+    },
+    "python_m5": {
+      "impl": "numpy+scipy.optimize BFGS",
+      "threads": 1,
+      "median_ms": 441.804,
+      "scale_ms_median": 441.804,
+      "peak_rss_mib": 86.406
+    },
+    "r_m5": {
+      "impl": "R stats::optim BFGS + Golub-Welsch AGQ",
+      "threads": 1,
+      "median_ms": 1165.37,
+      "scale_ms_median": 1165.37,
+      "peak_rss_mib": 169.875
+    }
+  },
+  "workloads": {
+    "scale": {
+      "raw_arm64": {
+        "median_ms": 525.318,
+        "min_ms": 509.382,
+        "max_ms": 548.641,
+        "peak_rss_mib": 2.672,
+        "threads": 1
+      },
+      "rust": {
+        "median_ms": 395.6,
+        "min_ms": 386.296,
+        "max_ms": 398.199,
+        "peak_rss_mib": 4.516,
+        "threads": 1
+      },
+      "c_o3": {
+        "median_ms": 824.226,
+        "min_ms": 669.355,
+        "max_ms": 1013.492,
+        "peak_rss_mib": 4.031,
+        "threads": 1
+      },
+      "python": {
+        "median_ms": 441.804,
+        "min_ms": 440.879,
+        "max_ms": 476.444,
+        "peak_rss_mib": 86.406,
+        "threads": 1
+      },
+      "r": {
+        "median_ms": 1165.37,
+        "min_ms": 1024.786,
+        "max_ms": 1318.925,
+        "peak_rss_mib": 169.875,
+        "threads": 1
+      }
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 1.12,
+    "rust_vs_r": 2.95,
+    "silicon_vs_python": 0.84,
+    "silicon_vs_r": 2.22,
+    "silicon_vs_c": 1.57,
+    "silicon_vs_rust": 0.75
+  },
+  "parity": {
+    "max_abs_diff": 1.819e-12,
+    "max_rel_diff": 1.616e-16
+  },
+  "silicon": {
+    "binary_bytes": 33148,
+    "binary_kib": 32.371,
+    "instructions": 3900,
+    "neon_instructions": 116
+  }
+}

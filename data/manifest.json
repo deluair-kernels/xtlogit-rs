@@ -1,0 +1,45 @@
+{
+  "format": "XTLOGT01",
+  "files": [
+    {
+      "file": "data/xtlogit_scale_20k.bin",
+      "size_bytes": 1216072,
+      "sha256": "f51131e5870fea29ea55657000418977debc3f362e84b308b0cd378093ad8735",
+      "n_obs": 20000,
+      "k_covs": 6,
+      "n_panels": 2000,
+      "n_quad": 12,
+      "model_mode": 0
+    },
+    {
+      "file": "data/xtlogit_parity_re.bin",
+      "size_bytes": 54072,
+      "sha256": "8cb533fe17da41a45c3653dedaee4d6c2b1e40be5f8fda9142085ed525a814eb",
+      "n_obs": 1200,
+      "k_covs": 4,
+      "n_panels": 150,
+      "n_quad": 12,
+      "model_mode": 0
+    },
+    {
+      "file": "data/xtlogit_parity_fe.bin",
+      "size_bytes": 44472,
+      "sha256": "50561423d0223fa5a0e2688f08e459836551a298d05d6c3286559a0ec49187c7",
+      "n_obs": 1200,
+      "k_covs": 3,
+      "n_panels": 150,
+      "n_quad": 12,
+      "model_mode": 1
+    },
+    {
+      "file": "data/xtlogit_parity_probit.bin",
+      "size_bytes": 54072,
+      "sha256": "cbacc70d331974634b9f43423fa536cfad599a93e05917c0f7c91389991ee300",
+      "n_obs": 1200,
+      "k_covs": 4,
+      "n_panels": 150,
+      "n_quad": 12,
+      "model_mode": 2
+    }
+  ]
+}
